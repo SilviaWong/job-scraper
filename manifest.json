@@ -10,13 +10,16 @@
     "tabs",
     "notifications",
     "sidePanel",
-    "downloads"
+    "downloads",
+    "debugger"
   ],
   "host_permissions": [
     "*://*.zhipin.com/*",
     "*://*.liepin.com/*",
     "*://*.51job.com/*",
-    "*://*.zhaopin.com/*"
+    "*://*.zhaopin.com/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "optional_host_permissions": [
     "http://*/*",
@@ -58,6 +61,7 @@
         "*://*.zhipin.com/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/boss_isolated.js"
       ],
       "run_at": "document_end",
@@ -68,6 +72,7 @@
         "*://*.zhipin.com/gongsi/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/boss_company_isolated.js"
       ],
       "run_at": "document_end",
@@ -89,6 +94,7 @@
         "*://*.51job.com/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/51job_isolated.js"
       ],
       "run_at": "document_end",
@@ -111,6 +117,7 @@
         "*://c.liepin.com/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/liepin_home_isolated.js"
       ],
       "run_at": "document_end",
@@ -133,6 +140,7 @@
         "*://www.liepin.com/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/liepin_search_isolated.js"
       ],
       "run_at": "document_end",
@@ -144,6 +152,7 @@
         "*://www.liepin.com/company/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/liepin_company_isolated.js"
       ],
       "run_at": "document_end",
@@ -166,6 +175,7 @@
         "*://*.zhaopin.com/*"
       ],
       "js": [
+        "utils/api_bridge.js",
         "content_scripts/zhilian_new_isolated.js"
       ],
       "run_at": "document_end",

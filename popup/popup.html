@@ -29,10 +29,20 @@
         <div class="settings" style="margin-top: 8px;">
             <label><input type="checkbox" id="unified-auto-scroll" checked> 自动往下翻页/下拉加载</label>
             <div style="margin-top: 4px;">
-                <label><input type="checkbox" id="unified-skip-scraped" checked> 跳过已抓取/黑名单职位</label>
+                <label title="取消勾选则按页面职位卡片从上到下依次点击抓取"><input type="checkbox" id="unified-skip-scraped"> 跳过已抓取/黑名单职位</label>
             </div>
             <div id="boss-list-only-container" style="margin-top: 4px; display: none;">
                 <label title="仅保存列表接口返回的薪资、经验、学历、技能、公司、HR等丰富字段，不点击卡片请求JD详情，几乎零风控"><input type="checkbox" id="boss-list-only"> 🛡️ 仅抓列表基础数据 (零点击防风控)</label>
+            </div>
+            <div id="boss-native-click-container" style="margin-top: 4px; display: none;">
+                <label title="通过 Chrome 调试协议模拟硬件级鼠标移动与点击 (isTrusted=true)，有效绕过前端自动化检测"><input type="checkbox" id="boss-native-click" checked> 🖱️ 原生硬件级真实点击 (防指纹检测)</label>
+            </div>
+            <div id="boss-safety-mode-container" style="margin-top: 6px; font-size: 13px; color: #555; display: none;">
+                <label for="boss-safety-mode">Boss 防风控节奏：</label>
+                <select id="boss-safety-mode" style="padding: 2px 4px; border-radius: 4px; border: 1px solid #ccc; font-size: 12px;">
+                    <option value="safe">🛡️ 安全防封档 (5~9.5s/条, 推荐)</option>
+                    <option value="normal">⚡ 常规标准档 (3~5.5s/条)</option>
+                </select>
             </div>
             <div id="open-mode-container" style="margin-top: 8px; font-size: 13px; color: #555;">
                 <label id="open-mode-label" for="unified-open-mode">51job / 猎聘详情打开方式：</label>

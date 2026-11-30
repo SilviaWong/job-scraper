@@ -6,10 +6,11 @@
     <title>招聘数据管理后台</title>
     <link rel="stylesheet" href="options.css">
     <script src="chart.js"></script>
-    <script src="wordcloud2.js"></script>
     <script src="../libs/xlsx.full.min.js"></script>
     <script src="../libs/job_normalizer.js"></script>
     <script src="../utils/storage.js"></script>
+    <script src="../utils/api_bridge.js"></script>
+    <script src="../utils/sanitize.js"></script>
     <script src="../utils/ai_stream.js"></script>
     <script src="../utils/export_helper.js"></script>
     
@@ -186,29 +187,51 @@
             </li>
         </ul>
         <div class="sidebar-footer">
-            <button id="btn-export-all" class="btn btn-primary">📥 导出当前全部</button>
-            <button id="btn-sync-data" class="btn btn-success" style="margin-top:10px;">🚀 强力同步爬取数据</button>
-            <button id="btn-clear-all" class="btn btn-danger" style="margin-top:10px;">🗑️ 清除所有数据</button>
+            <button id="btn-export-all" class="btn btn-primary">📥 导出当前 CSV</button>
+            <button id="btn-export-xlsx" class="btn btn-primary" style="margin-top:8px; background:#0ea5e9;">📊 导出 Excel (.xlsx)</button>
+            <div style="display:flex; gap:6px; margin-top:8px;">
+                <button id="btn-backup-json" class="btn" style="flex:1; background:#6366f1; color:#fff; font-size:12px; padding:7px 4px;">📦 全量备份</button>
+                <button id="btn-restore-json" class="btn" style="flex:1; background:#8b5cf6; color:#fff; font-size:12px; padding:7px 4px;">📂 恢复备份</button>
+                <input type="file" id="input-restore-json" accept=".json" style="display:none;">
+            </div>
+            <button id="btn-sync-data" class="btn btn-success" style="margin-top:8px;">🚀 强力同步爬取数据</button>
+            <button id="btn-clear-all" class="btn btn-danger" style="margin-top:8px;">🗑️ 清除所有数据</button>
         </div>
     </aside>
 
     <div class="main-content">
-        <div class="topbar">
+        <div class="topbar" style="flex-wrap: wrap; row-gap: 10px;">
             <div class="search-box">
-                <input type="text" id="search-input" placeholder="搜索公司、职位或福利...">
+                <input type="text" id="search-input" placeholder="搜索公司、职位、技能或福利...">
             </div>
-            <div class="filter-box" style="gap: 15px; white-space: nowrap;">
+            <div class="filter-box" style="gap: 12px; flex-wrap: wrap; align-items: center;">
                 <button class="btn btn-warning btn-small" id="btn-batch-ai-score">⚡ 批量 AI 诊断</button>
-                <label style="display:flex; align-items:center; cursor:pointer; font-size: 14px; white-space: nowrap;">
-                    <input type="checkbox" id="filter-favorites-only" style="margin-right:5px;"> ⭐ 只看收藏
+                <select id="filter-salary-min" style="padding: 5px 8px; border: 1px solid #dcdfe6; border-radius: 6px; font-size: 13px; background: #fff;">
+                    <option value="0">💰 全部薪资</option>
+                    <option value="10">💰 10k 以上</option>
+                    <option value="15">💰 15k 以上</option>
+                    <option value="20">💰 20k 以上</option>
+                    <option value="30">💰 30k 以上</option>
+                </select>
+                <select id="sort-jobs" style="padding: 5px 8px; border: 1px solid #dcdfe6; border-radius: 6px; font-size: 13px; background: #fff;">
+                    <option value="default">↕️ 默认排序</option>
+                    <option value="ai-desc">🤖 AI 匹配分从高到低</option>
+                    <option value="salary-desc">💵 薪资上限从高到低</option>
+                    <option value="time-desc">🕒 更新时间最新</option>
+                </select>
+                <label style="display:flex; align-items:center; cursor:pointer; font-size: 13px; color: #d97706; white-space: nowrap;">
+                    <input type="checkbox" id="filter-exclude-proxy" style="margin-right:4px;"> 🚫 排除外包/猎头
+                </label>
+                <label style="display:flex; align-items:center; cursor:pointer; font-size: 13px; white-space: nowrap;">
+                    <input type="checkbox" id="filter-favorites-only" style="margin-right:4px;"> ⭐ 只看收藏
                 </label>
                 <label
-                    style="display:flex; align-items:center; cursor:pointer; font-size: 14px; color: #e74c3c; white-space: nowrap;">
-                    <input type="checkbox" id="filter-show-blacklisted" style="margin-right:5px;"> ⛔ 显示已拉黑
+                    style="display:flex; align-items:center; cursor:pointer; font-size: 13px; color: #e74c3c; white-space: nowrap;">
+                    <input type="checkbox" id="filter-show-blacklisted" style="margin-right:4px;"> ⛔ 显示已拉黑
                 </label>
                 <label
-                    style="display:flex; align-items:center; cursor:pointer; font-size: 14px; color: #7f8c8d; white-space: nowrap;">
-                    <input type="checkbox" id="filter-show-hidden" style="margin-right:5px;"> 👁️ 显示不合适职位
+                    style="display:flex; align-items:center; cursor:pointer; font-size: 13px; color: #7f8c8d; white-space: nowrap;">
+                    <input type="checkbox" id="filter-show-hidden" style="margin-right:4px;"> 👁️ 显示不合适职位
                 </label>
             </div>
             <div class="stats">

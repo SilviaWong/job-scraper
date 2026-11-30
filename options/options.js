@@ -239,7 +239,7 @@ document.addEventListener('DOMContentLoaded', () => {
             div.onmouseout = () => { if (!isActive) div.style.background = 'transparent'; };
 
             div.innerHTML = `
-                <div style="font-weight: 500; color: ${isActive ? '#007bff' : '#333'}; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px;">${p.name || '未命名配置'}</div>
+                <div style="font-weight: 500; color: ${isActive ? '#007bff' : '#333'}; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px;">${SafeDom.escapeHtml(p.name || '未命名配置')}</div>
                 ${isActive ? '<div style="width: 8px; height: 8px; border-radius: 50%; background: #007bff; flex-shrink: 0;"></div>' : ''}
             `;
 
@@ -970,19 +970,32 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
 
-    // 渲染卡片
+    // 渲染卡片（分页懒加载，避免大数据量一次性渲染卡顿）
+    let cardLoadObserver = null;
+    const CARD_PAGE_SIZE = 40;
+
     function renderCards(data) {
         currentDisplayedJobs = data;
         totalCount.textContent = data ? data.length : 0;
         const totalLabel = document.getElementById('total-label');
         if (totalLabel) totalLabel.textContent = '条数据';
+
+        if (cardLoadObserver) {
+            cardLoadObserver.disconnect();
+            cardLoadObserver = null;
+        }
+        const oldSentinel = document.getElementById('cards-load-more-sentinel');
+        if (oldSentinel) oldSentinel.remove();
+
         cardGrid.innerHTML = '';
         if (!data || data.length === 0) {
             cardGrid.innerHTML = '<div class="empty-state">当前没有数据。</div>';
             return;
         }
 
-        data.forEach(job => {
+        let renderedCount = 0;
+
+        const appendJobCard = (job, container) => {
             const card = document.createElement('div');
             card.className = 'card';
 
@@ -1013,7 +1026,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 tags = tags.split(',').filter(t => t.trim());
             }
             if (Array.isArray(tags)) {
-                tagsHtml = tags.slice(0, 3).map(tag => `<span class="card-tag">${tag}</span>`).join('');
+                tagsHtml = tags.slice(0, 3).map(tag => `<span class="card-tag">${SafeDom.escapeHtml(tag)}</span>`).join('');
             }
 
             const jobId = getJobId(job);
@@ -1038,19 +1051,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     bgColor = '#ffedd5';
                 }
 
-                aiScoreElement = `<div style="display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; border-radius: 50%; background-color: ${bgColor}; color: ${textColor}; font-size: 15px; font-weight: bold; margin-left: 12px; flex-shrink: 0; box-shadow: 0 2px 6px rgba(0,0,0,0.04);">${aiScoreData.score}分</div>`;
+                aiScoreElement = `<div style="display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; border-radius: 50%; background-color: ${bgColor}; color: ${textColor}; font-size: 15px; font-weight: bold; margin-left: 12px; flex-shrink: 0; box-shadow: 0 2px 6px rgba(0,0,0,0.04);">${SafeDom.escapeHtml(aiScoreData.score)}分</div>`;
             }
 
             let proxyTagsHtml = '';
             if (proxyTypeStr) {
                 proxyTypeStr.split(',').forEach(type => {
                     if (type.trim()) {
-                        proxyTagsHtml += `<span class="card-tag" style="background-color: #fce4ec; color: #c2185b; border: 1px solid #f8bbd0;">${type.trim()}</span>`;
+                        proxyTagsHtml += `<span class="card-tag" style="background-color: #fce4ec; color: #c2185b; border: 1px solid #f8bbd0;">${SafeDom.escapeHtml(type.trim())}</span>`;
                     }
                 });
             }
             if (clientCompany) {
-                proxyTagsHtml += `<span class="card-tag" style="background-color: #e3f2fd; color: #1976d2; border: 1px solid #bbdefb;">客户公司: ${clientCompany}</span>`;
+                proxyTagsHtml += `<span class="card-tag" style="background-color: #e3f2fd; color: #1976d2; border: 1px solid #bbdefb;">客户公司: ${SafeDom.escapeHtml(clientCompany)}</span>`;
             }
 
             const rawSource = job['源数据'] || {};
@@ -1058,30 +1071,44 @@ document.addEventListener('DOMContentLoaded', () => {
             const refreshTime = liepinJob.refreshTime || rawSource.refreshTime || '';
             const jobProps = (rawSource.jobDetailJson && rawSource.jobDetailJson.supplementalDomData && rawSource.jobDetailJson.supplementalDomData.jobProperties) || '';
 
-            let hiddenTagHtml = job['是否隐藏'] ? `<div class="card-tags" style="margin-top: 8px; margin-bottom: 12px;"><span class="card-tag" style="background-color: #ffebee; color: #d32f2f; border: 1px solid #ef9a9a; font-weight: bold;">[失效/不合适] ${(job['人工标签'] || []).join('、')}</span></div>` : '';
+            let hiddenTagHtml = job['是否隐藏'] ? `<div class="card-tags" style="margin-top: 8px; margin-bottom: 12px;"><span class="card-tag" style="background-color: #ffebee; color: #d32f2f; border: 1px solid #ef9a9a; font-weight: bold;">[失效/不合适] ${SafeDom.escapeHtml((job['人工标签'] || []).join('、'))}</span></div>` : '';
+
+            const safeJobName = SafeDom.escapeHtml(jobName);
+            const safeSalary = SafeDom.escapeHtml(salary);
+            const safeCompanyName = SafeDom.escapeHtml(companyName);
+            const safePlatform = SafeDom.escapeHtml(platform);
+            const safeLocation = SafeDom.escapeHtml(location);
+            const safeExperience = SafeDom.escapeHtml(experience);
+            const safeDegree = SafeDom.escapeHtml(degree);
+            const safePublishTime = SafeDom.escapeHtml(job['发布时间'] || '');
+            const safePublishDay = SafeDom.escapeHtml(job['发布时间'] ? String(job['发布时间']).split('T')[0] : '');
+            const safeUpdateTime = SafeDom.escapeHtml(job['页面更新时间'] || '');
+            const safeUpdateDay = SafeDom.escapeHtml(job['页面更新时间'] ? String(job['页面更新时间']).split('T')[0] : '');
+            const safeRefreshTime = SafeDom.escapeHtml(refreshTime);
+            const safeJobProps = SafeDom.escapeHtml(jobProps ? String(jobProps).split(/\s+/).pop() : '');
 
             card.innerHTML = `
                 <div class="card-header" style="align-items: center;">
-                    <h3 class="card-title" title="${jobName}" style="display: flex; align-items: center; margin: 0; flex-wrap: wrap;">
-                        <span style="margin-right: 12px;">${jobName}</span>
-                        <span class="card-salary" style="margin: 0;">${salary}</span>
+                    <h3 class="card-title" title="${safeJobName}" style="display: flex; align-items: center; margin: 0; flex-wrap: wrap;">
+                        <span style="margin-right: 12px;">${safeJobName}</span>
+                        <span class="card-salary" style="margin: 0;">${safeSalary}</span>
                     </h3>
                     ${aiScoreElement}
                 </div>
-                <div class="card-company" title="${companyName}">${companyName}</div>
+                <div class="card-company" title="${safeCompanyName}">${safeCompanyName}</div>
                 <div class="card-tags">
-                    ${platform ? `<span class="card-tag" style="background-color: #e8eaed; color: #5f6368;">${platform}</span>` : ''}
-                    <span class="card-tag">${location}</span>
-                    <span class="card-tag">${experience}</span>
-                    <span class="card-tag">${degree}</span>
+                    ${platform ? `<span class="card-tag" style="background-color: #e8eaed; color: #5f6368;">${safePlatform}</span>` : ''}
+                    <span class="card-tag">${safeLocation}</span>
+                    <span class="card-tag">${safeExperience}</span>
+                    <span class="card-tag">${safeDegree}</span>
                     ${tagsHtml}
                     ${proxyTagsHtml}
                 </div>
                 <div class="card-timeline" style="font-size: 12px; color: #7f8c8d; margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 12px; border-top: 1px dashed #eee; padding-top: 8px;">
-                    ${job['发布时间'] ? `<span title="${job['发布时间']}"><span style="color:#bdc3c7">首发:</span> ${job['发布时间'].split('T')[0]}</span>` : ''}
-                    ${job['页面更新时间'] ? `<span title="${job['页面更新时间']}"><span style="color:#bdc3c7">修改:</span> ${job['页面更新时间'].split('T')[0]}</span>` : ''}
-                    ${refreshTime ? `<span><span style="color:#bdc3c7">刷新:</span> ${refreshTime}</span>` : ''}
-                    ${jobProps ? `<span><span style="color:#bdc3c7">状态:</span> ${jobProps.split(/\s+/).pop()}</span>` : ''}
+                    ${job['发布时间'] ? `<span title="${safePublishTime}"><span style="color:#bdc3c7">首发:</span> ${safePublishDay}</span>` : ''}
+                    ${job['页面更新时间'] ? `<span title="${safeUpdateTime}"><span style="color:#bdc3c7">修改:</span> ${safeUpdateDay}</span>` : ''}
+                    ${refreshTime ? `<span><span style="color:#bdc3c7">刷新:</span> ${safeRefreshTime}</span>` : ''}
+                    ${jobProps ? `<span><span style="color:#bdc3c7">状态:</span> ${safeJobProps}</span>` : ''}
                 </div>
                 ${hiddenTagHtml}
                 <div class="card-footer">
@@ -1098,7 +1125,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                 </div>
             `;
-            cardGrid.appendChild(card);
+            container.appendChild(card);
 
             const favBtn = card.querySelector('.btn-favorite');
             if (favBtn) {
@@ -1167,7 +1194,49 @@ document.addEventListener('DOMContentLoaded', () => {
                     deleteJob(job['职位ID']);
                 });
             }
-        });
+        };
+
+        const renderNextChunk = () => {
+            if (renderedCount >= data.length) return;
+            const frag = document.createDocumentFragment();
+            const end = Math.min(renderedCount + CARD_PAGE_SIZE, data.length);
+            for (let i = renderedCount; i < end; i++) {
+                appendJobCard(data[i], frag);
+            }
+            cardGrid.appendChild(frag);
+            renderedCount = end;
+
+            const existingSentinel = document.getElementById('cards-load-more-sentinel');
+            if (existingSentinel) existingSentinel.remove();
+
+            if (renderedCount < data.length) {
+                const sentinel = document.createElement('div');
+                sentinel.id = 'cards-load-more-sentinel';
+                sentinel.style.cssText = 'grid-column: 1 / -1; text-align: center; padding: 18px 0;';
+                const loadMoreBtn = document.createElement('button');
+                loadMoreBtn.className = 'btn btn-primary';
+                loadMoreBtn.style.cssText = 'width: auto; padding: 8px 24px; background: #3b82f6;';
+                loadMoreBtn.textContent = `加载更多职位 (已展示 ${renderedCount} / 共 ${data.length} 条)`;
+                loadMoreBtn.addEventListener('click', renderNextChunk);
+                sentinel.appendChild(loadMoreBtn);
+                cardGrid.appendChild(sentinel);
+
+                if (typeof IntersectionObserver !== 'undefined') {
+                    if (cardLoadObserver) cardLoadObserver.disconnect();
+                    cardLoadObserver = new IntersectionObserver((entries) => {
+                        if (entries.some(e => e.isIntersecting)) {
+                            renderNextChunk();
+                        }
+                    }, { rootMargin: '200px' });
+                    cardLoadObserver.observe(sentinel);
+                }
+            } else if (cardLoadObserver) {
+                cardLoadObserver.disconnect();
+                cardLoadObserver = null;
+            }
+        };
+
+        renderNextChunk();
     }
 
     // 看板渲染
@@ -1215,14 +1284,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 let aiBadge = '';
                 if (aiScoreData) {
                     let badgeColor = aiScoreData.matchLevel === '高匹配' ? '#2ecc71' : (aiScoreData.matchLevel === '中匹配' ? '#f39c12' : '#e74c3c');
-                    aiBadge = `<span style="margin-left: 5px; font-size: 10px; padding: 1px 4px; border-radius: 8px; background-color: ${badgeColor}; color: white;">AI ${aiScoreData.score}分</span>`;
+                    aiBadge = `<span style="margin-left: 5px; font-size: 10px; padding: 1px 4px; border-radius: 8px; background-color: ${badgeColor}; color: white;">AI ${SafeDom.escapeHtml(aiScoreData.score)}分</span>`;
                 }
 
+                const safeKanbanJobName = SafeDom.escapeHtml(jobName);
+                const safeKanbanCompany = SafeDom.escapeHtml(companyName);
+                const safeKanbanSalary = SafeDom.escapeHtml(salary);
+
                 card.innerHTML = `
-                    <div class="job-title" title="${jobName}">${jobName}${aiBadge}</div>
-                    <div class="company" title="${companyName}">${companyName}</div>
+                    <div class="job-title" title="${safeKanbanJobName}">${safeKanbanJobName}${aiBadge}</div>
+                    <div class="company" title="${safeKanbanCompany}">${safeKanbanCompany}</div>
                     <div class="footer">
-                        <span class="salary">${salary}</span>
+                        <span class="salary">${safeKanbanSalary}</span>
                         <div>
                             <button class="btn-small btn-interview" style="padding: 2px 5px; font-size: 11px; background:#27ae60; color:#fff;">📅</button>
                             <button class="btn-small btn-ai" style="padding: 2px 5px; font-size: 11px;">AI</button>
@@ -1342,7 +1415,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setSafeText('modal-create-time', job['创建时间'] || job['采集日期'] || '-');
 
         const modalDesc = document.getElementById('modal-desc');
-        if (modalDesc) modalDesc.innerHTML = (job['职位描述'] || '-').replace(/\\n/g, '<br>');
+        if (modalDesc) modalDesc.innerHTML = SafeDom.formatSafeTextWithBreaks(job['职位描述'], '-');
 
         const address = job['详细完整地址'] || job['详细工作地址'] || job['详细地址'] || '-';
         document.getElementById('modal-address').textContent = address;
@@ -1356,13 +1429,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!detailUrl && job['平台'] === 'Boss直聘' && job['职位ID']) {
             detailUrl = `https://www.zhipin.com/job_detail/${job['职位ID']}.html`;
         }
-        document.getElementById('modal-link-btn').href = detailUrl || '#';
+        document.getElementById('modal-link-btn').href = SafeDom.sanitizeHttpUrl(detailUrl, '#');
 
         let tagsHtml = '';
         let tags = job['技能标签'] || '';
         if (typeof tags === 'string') tags = tags.split(',').filter(t => t.trim());
         if (Array.isArray(tags)) {
-            tagsHtml = tags.map(tag => `<span class="benefit-tag">${tag}</span>`).join('');
+            tagsHtml = tags.map(tag => `<span class="benefit-tag">${SafeDom.escapeHtml(tag)}</span>`).join('');
         }
         const modalSkills = document.getElementById('modal-skills-tags');
         const modalSkillsTitle = document.getElementById('modal-skills-title');
@@ -1375,7 +1448,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let welfare = job['公司福利'] || '';
         if (typeof welfare === 'string') welfare = welfare.split(',').filter(t => t.trim());
         if (Array.isArray(welfare)) {
-            welfareHtml = welfare.map(w => `<span class="benefit-tag">${w}</span>`).join('');
+            welfareHtml = welfare.map(w => `<span class="benefit-tag">${SafeDom.escapeHtml(w)}</span>`).join('');
         }
         const modalWelfare = document.getElementById('modal-welfare-tags');
         const modalWelfareTitle = document.getElementById('modal-welfare-title');
@@ -1425,8 +1498,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     aiScoreTimeEl.textContent = '最新评分';
                 }
             }
-            let htmlContent = savedScore.resultText.replace(/\n/g, '<br>');
-            htmlContent = htmlContent.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+            const htmlContent = SafeDom.formatSafeMarkdown(savedScore.resultText || '');
             if (aiAnalysisContentDiv) aiAnalysisContentDiv.innerHTML = htmlContent;
             if (btnGenerateIntro) btnGenerateIntro.style.display = 'flex';
         } else {
@@ -1436,7 +1508,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (aiIntros[jobId]) {
             if (introductionContent) introductionContent.style.display = 'flex';
             if (introductionEmpty) introductionEmpty.style.display = 'none';
-            if (introText) introText.innerHTML = aiIntros[jobId];
+            const normalizedSavedIntro = String(aiIntros[jobId]).replace(/<br\s*\/?>/gi, '\n');
+            if (introText) introText.innerHTML = SafeDom.formatSafeTextWithBreaks(normalizedSavedIntro, '');
             if (introHeaderActions) introHeaderActions.style.display = 'flex';
         } else {
             if (introductionContent) introductionContent.style.display = 'none';
@@ -1714,7 +1787,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     jobDesc: jobDesc,
                     onChunk: (chunk, fullText) => {
                         if (introText) {
-                            introText.innerHTML = fullText.replace(/\n/g, '<br>') + '<span class="typing-cursor"></span>';
+                            introText.innerHTML = SafeDom.formatSafeTextWithBreaks(fullText, '') + '<span class="typing-cursor"></span>';
                         }
                     }
                 })
@@ -1737,16 +1810,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 })
             );
 
-            const formattedIntro = (response.resultText || '').replace(/\n/g, '<br>');
-            if (introText) introText.innerHTML = formattedIntro;
+            const rawIntroText = response.resultText || '';
+            if (introText) introText.innerHTML = SafeDom.formatSafeTextWithBreaks(rawIntroText, '');
             if (introHeaderActions) introHeaderActions.style.display = 'flex';
 
             const jobId = getJobId(currentJob);
-            aiIntros[jobId] = formattedIntro;
+            aiIntros[jobId] = rawIntroText;
             chrome.storage.local.set({ ai_job_intros: aiIntros });
 
         } catch (error) {
-            if (introText) introText.innerHTML = `<span style="color:#FF3B30;">生成失败: ${error.message}</span>`;
+            if (introText) introText.innerHTML = `<span style="color:#FF3B30;">生成失败: ${SafeDom.escapeHtml(error && error.message ? error.message : String(error))}</span>`;
         }
     }
 
@@ -1795,19 +1868,51 @@ document.addEventListener('DOMContentLoaded', () => {
         return job['职位ID'] || job['干净链接'] || job['职位链接'] || `${job['职位名称']}-${job['公司名称']}`;
     }
 
+    function extractMaxSalaryK(salaryStr) {
+        const s = String(salaryStr || '').trim();
+        if (!s) return 0;
+        const kMatches = [...s.matchAll(/(\d+(?:\.\d+)?)\s*[kK]/g)];
+        if (kMatches.length > 0) {
+            return Math.max(...kMatches.map(m => parseFloat(m[1]) || 0));
+        }
+        const wanMatches = [...s.matchAll(/(\d+(?:\.\d+)?)\s*万/g)];
+        if (wanMatches.length > 0) {
+            return Math.max(...wanMatches.map(m => (parseFloat(m[1]) || 0) * 10));
+        }
+        return 0;
+    }
+
     function applyFilters() {
         if (currentSource === 'dashboard-data') return;
 
         const kw = searchInput.value.trim().toLowerCase();
         const showFavOnly = filterFavoritesOnly && filterFavoritesOnly.checked;
         const showBlacklisted = filterShowBlacklisted && filterShowBlacklisted.checked;
-        const filterShowHidden = document.getElementById('filter-show-hidden');
-        const showHidden = filterShowHidden && filterShowHidden.checked;
+        const filterShowHiddenEl = document.getElementById('filter-show-hidden');
+        const showHidden = filterShowHiddenEl && filterShowHiddenEl.checked;
+        const filterExcludeProxyEl = document.getElementById('filter-exclude-proxy');
+        const excludeProxy = filterExcludeProxyEl && filterExcludeProxyEl.checked;
+        const filterSalaryMinEl = document.getElementById('filter-salary-min');
+        const minSalaryK = filterSalaryMinEl ? parseFloat(filterSalaryMinEl.value) || 0 : 0;
+        const sortJobsEl = document.getElementById('sort-jobs');
+        const sortBy = sortJobsEl ? sortJobsEl.value : 'default';
 
-        let filtered = allData;
+        let filtered = allData.slice();
 
         if (!showHidden) {
             filtered = filtered.filter(job => !job['是否隐藏']);
+        }
+
+        if (excludeProxy) {
+            filtered = filtered.filter(job => {
+                const proxy = String(job['岗位类型_外包猎头'] || '');
+                const title = String(job['职位名称'] || '');
+                return !proxy && !title.includes('外包') && !title.includes('猎头');
+            });
+        }
+
+        if (minSalaryK > 0) {
+            filtered = filtered.filter(job => extractMaxSalaryK(job['薪资待遇']) >= minSalaryK);
         }
 
         if (showFavOnly) {
@@ -1823,22 +1928,52 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (kw) {
             filtered = filtered.filter(job => {
-                const name = (job['职位名称'] || '').toLowerCase();
-                const comp = (job['公司名称'] || '').toLowerCase();
-                return name.includes(kw) || comp.includes(kw);
+                const haystack = [
+                    job['职位名称'],
+                    job['公司名称'],
+                    job['公司全称'],
+                    job['技能标签'],
+                    job['公司福利'],
+                    job['工作地点']
+                ].filter(Boolean).join(' ').toLowerCase();
+                return haystack.includes(kw);
             });
         }
 
-
+        if (sortBy === 'ai-desc') {
+            filtered.sort((a, b) => {
+                const scoreA = (aiScores[getJobId(a)] && aiScores[getJobId(a)].score) || -1;
+                const scoreB = (aiScores[getJobId(b)] && aiScores[getJobId(b)].score) || -1;
+                return scoreB - scoreA;
+            });
+        } else if (sortBy === 'salary-desc') {
+            filtered.sort((a, b) => extractMaxSalaryK(b['薪资待遇']) - extractMaxSalaryK(a['薪资待遇']));
+        } else if (sortBy === 'time-desc') {
+            filtered.sort((a, b) => {
+                const timeA = String(a['页面更新时间'] || a['更新时间'] || a['创建时间'] || '');
+                const timeB = String(b['页面更新时间'] || b['更新时间'] || b['创建时间'] || '');
+                return timeB.localeCompare(timeA);
+            });
+        }
 
         renderCards(filtered);
     }
 
-    searchInput.addEventListener('input', applyFilters);
+    let searchDebounceTimer = null;
+    searchInput.addEventListener('input', () => {
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(applyFilters, 250);
+    });
     if (filterFavoritesOnly) filterFavoritesOnly.addEventListener('change', applyFilters);
     filterShowBlacklisted.addEventListener('change', applyFilters);
     const filterShowHidden = document.getElementById('filter-show-hidden');
     if (filterShowHidden) filterShowHidden.addEventListener('change', applyFilters);
+    const filterExcludeProxy = document.getElementById('filter-exclude-proxy');
+    if (filterExcludeProxy) filterExcludeProxy.addEventListener('change', applyFilters);
+    const filterSalaryMin = document.getElementById('filter-salary-min');
+    if (filterSalaryMin) filterSalaryMin.addEventListener('change', applyFilters);
+    const sortJobsSelect = document.getElementById('sort-jobs');
+    if (sortJobsSelect) sortJobsSelect.addEventListener('change', applyFilters);
 
     // 不合适标签模态框逻辑
     let currentTaggingJobId = null;
@@ -1868,7 +2003,7 @@ document.addEventListener('DOMContentLoaded', () => {
         currentSelectedTags.forEach(tag => {
             const span = document.createElement('span');
             span.style.cssText = 'background: #e0f2fe; color: #0284c7; padding: 4px 8px; border-radius: 4px; font-size: 12px; display: flex; align-items: center; gap: 6px;';
-            span.innerHTML = `<span>${tag}</span><span style="cursor:pointer; font-weight:bold; color: #0284c7;">&times;</span>`;
+            span.innerHTML = `<span>${SafeDom.escapeHtml(tag)}</span><span style="cursor:pointer; font-weight:bold; color: #0284c7;">&times;</span>`;
             span.querySelector('span:last-child').addEventListener('click', () => {
                 currentSelectedTags.delete(tag);
                 renderSelectedTags();
@@ -1930,9 +2065,10 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // 导出当前展示的数据 (受筛选影响)
+    // 导出当前展示的数据 (CSV)
     btnExportAll.addEventListener('click', () => {
-        if (allData.length === 0) {
+        const targetData = (currentDisplayedJobs && currentDisplayedJobs.length > 0) ? currentDisplayedJobs : allData;
+        if (targetData.length === 0) {
             showStatus('没有数据可导出', 'warning');
             return;
         }
@@ -1941,8 +2077,103 @@ document.addEventListener('DOMContentLoaded', () => {
         if (currentSource === 'liepin-data') prefix = '猎聘';
         if (currentSource === 'zhilian-data') prefix = '智联招聘';
         if (currentSource === 'merged-data' || currentSource === 'dashboard-data') prefix = '全网合并';
-        exportToCSV(allData, prefix + '_全部数据');
+        exportToCSV(targetData, prefix + '_全部数据');
     });
+
+    // 导出标准 Excel (.xlsx)
+    const btnExportXlsx = document.getElementById('btn-export-xlsx');
+    if (btnExportXlsx) {
+        btnExportXlsx.addEventListener('click', () => {
+            const targetData = (currentDisplayedJobs && currentDisplayedJobs.length > 0) ? currentDisplayedJobs : allData;
+            if (targetData.length === 0) {
+                showStatus('没有数据可导出', 'warning');
+                return;
+            }
+            let prefix = 'BOSS直聘';
+            if (currentSource === '51job-data') prefix = '51JOB';
+            if (currentSource === 'liepin-data') prefix = '猎聘';
+            if (currentSource === 'zhilian-data') prefix = '智联招聘';
+            if (currentSource === 'merged-data' || currentSource === 'dashboard-data') prefix = '全网合并';
+            const today = new Date().toISOString().slice(0, 10);
+            try {
+                if (typeof ExportHelper !== 'undefined') {
+                    ExportHelper.exportToExcel(targetData, `${prefix}_职位数据_${today}.xlsx`);
+                    showStatus(`已成功导出 ${targetData.length} 条职位至 Excel (.xlsx)`, 'success');
+                } else {
+                    exportToCSV(targetData, `${prefix}_全部数据`);
+                }
+            } catch (err) {
+                showStatus('导出 Excel 失败: ' + err.message, 'error');
+            }
+        });
+    }
+
+    // 纯本地全量 JSON 备份与一键恢复
+    const btnBackupJson = document.getElementById('btn-backup-json');
+    const btnRestoreJson = document.getElementById('btn-restore-json');
+    const inputRestoreJson = document.getElementById('input-restore-json');
+
+    if (btnBackupJson) {
+        btnBackupJson.addEventListener('click', () => {
+            chrome.storage.local.get(null, (allStorage) => {
+                try {
+                    const backupPayload = {
+                        version: '1.2',
+                        exportedAt: new Date().toISOString(),
+                        data: allStorage || {}
+                    };
+                    const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: 'application/json;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `job_scraper_backup_${new Date().toISOString().slice(0, 10)}.json`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    showStatus(`全量备份已导出 (${Object.keys(allStorage || {}).length} 项存储键)`, 'success');
+                } catch (err) {
+                    showStatus('全量备份失败: ' + err.message, 'error');
+                }
+            });
+        });
+    }
+
+    if (btnRestoreJson && inputRestoreJson) {
+        btnRestoreJson.addEventListener('click', () => {
+            inputRestoreJson.value = '';
+            inputRestoreJson.click();
+        });
+
+        inputRestoreJson.addEventListener('change', (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (ev) => {
+                try {
+                    const parsed = JSON.parse(ev.target.result);
+                    const storageData = (parsed && parsed.data && typeof parsed.data === 'object') ? parsed.data : parsed;
+                    if (!storageData || typeof storageData !== 'object' || Array.isArray(storageData)) {
+                        throw new Error('备份文件格式无效');
+                    }
+                    const keyCount = Object.keys(storageData).length;
+                    if (!confirm(`确认从备份文件恢复 ${keyCount} 项数据吗？\n这将会覆盖当前扩展中对应的本地缓存。`)) {
+                        return;
+                    }
+                    chrome.storage.local.set(storageData, () => {
+                        showStatus('备份数据恢复成功，正在刷新面板...', 'success');
+                        if (typeof JobStorage !== 'undefined') {
+                            JobStorage.syncFromChromeStorage().catch(() => {});
+                        }
+                        setTimeout(() => location.reload(), 800);
+                    });
+                } catch (err) {
+                    showStatus('恢复备份失败: ' + err.message, 'error');
+                }
+            };
+            reader.readAsText(file);
+        });
+    }
 
     // 一键同步到本地服务器
     const btnSyncData = document.getElementById('btn-sync-data');
@@ -2023,7 +2254,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             chrome.storage.local.get(selectedKeys, async (res) => {
                 try {
-                    const response = await fetch('http://localhost:3000/api/sync-all', {
+                    const response = await JobPilotApi.fetch('/api/sync-all', {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json'
@@ -2573,63 +2804,29 @@ document.addEventListener('DOMContentLoaded', () => {
 ${text}
 `;
         try {
-            let finalUrl = activeAi.url.trim();
-            const isClaude = activeAi.model.toLowerCase().includes('claude') || finalUrl.includes('anthropic');
-            const isGemini = activeAi.model.toLowerCase().includes('gemini');
-            let headers = { 'Content-Type': 'application/json' };
-            let body = {};
-
-            if (isClaude && !finalUrl.includes('chat/completions')) {
-                headers['x-api-key'] = activeAi.key;
-                headers['anthropic-version'] = '2023-06-01';
-                body = {
+            const response = await new Promise((resolve, reject) => {
+                chrome.runtime.sendMessage({
+                    action: 'aiParseInterview',
+                    url: activeAi.url,
+                    key: activeAi.key,
                     model: activeAi.model,
-                    max_tokens: 1500,
-                    messages: [{ role: 'user', content: prompt }]
-                };
-            } else if (isGemini && !finalUrl.includes('chat/completions')) {
-                if (!finalUrl.includes(':generateContent')) {
-                    finalUrl = finalUrl.replace(/\/$/, '') + `/v1beta/models/${activeAi.model}:generateContent`;
-                }
-                headers['x-goog-api-key'] = activeAi.key;
-                body = {
-                    contents: [{ role: 'user', parts: [{ text: prompt }] }]
-                };
-            } else {
-                headers['Authorization'] = `Bearer ${activeAi.key}`;
-                body = {
-                    model: activeAi.model,
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0.1
-                };
-            }
-
-            const response = await fetch(finalUrl, {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(body)
+                    prompt: prompt
+                }, (res) => {
+                    if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+                    else if (res && res.success) resolve(res);
+                    else reject(new Error(res ? res.error : '未知错误'));
+                });
             });
 
-            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-            const data = await response.json();
-
-            let resultText = '';
-            if (isClaude && !finalUrl.includes('chat/completions')) {
-                resultText = (data.content && data.content[0] && data.content[0].text) || '';
-            } else if (isGemini && !finalUrl.includes('chat/completions')) {
-                resultText = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0] && data.candidates[0].content.parts[0].text) || '';
-            } else {
-                resultText = (data.choices && data.choices[0] && data.choices[0].message.content) || '';
-            }
-
             // Clean markdown json block if any
-            resultText = resultText.replace(/^```json/m, '').replace(/^```/m, '').trim();
+            let resultText = (response.resultText || '').replace(/^```json\s*/im, '').replace(/^```\s*/im, '').replace(/```\s*$/im, '').trim();
             const parsed = JSON.parse(resultText);
 
             if (parsed.startTime) interviewStartTime.value = parsed.startTime;
             if (parsed.endTime) interviewEndTime.value = parsed.endTime;
             if (parsed.location) interviewLocation.value = parsed.location;
             if (parsed.notes) interviewNotes.value = parsed.notes;
+            showStatus('面试信息解析完成', 'success');
 
         } catch (error) {
             console.error('AI 解析失败', error);
@@ -2752,14 +2949,14 @@ ${text}
 
                 let tagsHtml = '';
                 if (q.tags) {
-                    tagsHtml = q.tags.split(',').map(t => t.trim()).filter(t => t).map(t => `<span style="background: #eef2f5; color: #555; font-size: 12px; padding: 2px 6px; border-radius: 4px; display: inline-block; margin: 2px;">${t}</span>`).join('');
+                    tagsHtml = q.tags.split(',').map(t => t.trim()).filter(t => t).map(t => `<span style="background: #eef2f5; color: #555; font-size: 12px; padding: 2px 6px; border-radius: 4px; display: inline-block; margin: 2px;">${SafeDom.escapeHtml(t)}</span>`).join('');
                 }
 
                 tr.innerHTML = `
-                    <td style="padding: 12px 16px; color: #888;">${q.serialNo || '-'}</td>
-                    <td style="padding: 12px 16px; font-weight: 500; color: #333;">${q.title || '无题干'}</td>
-                    <td style="padding: 12px 16px; color: #555;">${q.themeCategory || '-'}</td>
-                    <td style="padding: 12px 16px; color: #555;">${q.subCategory || '-'}</td>
+                    <td style="padding: 12px 16px; color: #888;">${SafeDom.escapeHtml(q.serialNo || '-')}</td>
+                    <td style="padding: 12px 16px; font-weight: 500; color: #333;">${SafeDom.escapeHtml(q.title || '无题干')}</td>
+                    <td style="padding: 12px 16px; color: #555;">${SafeDom.escapeHtml(q.themeCategory || '-')}</td>
+                    <td style="padding: 12px 16px; color: #555;">${SafeDom.escapeHtml(q.subCategory || '-')}</td>
                     <td style="padding: 12px 16px;">${tagsHtml || '-'}</td>
                     <td style="padding: 12px 16px;">
                         <button class="btn-edit-q" style="background: transparent; border: 1px solid #007bff; border-radius: 4px; color: #007bff; cursor: pointer; padding: 4px 10px; font-size: 12px;">编辑</button>
@@ -3167,15 +3364,17 @@ ${text}
                     card.className = 'card';
                     card.style = 'margin: 0; min-height: unset;';
 
-                    const tagsHtml = (job.tags || []).map(t => `<span class="card-tag">${t}</span>`).join('');
+                    const tagsHtml = (job.tags || []).map(t => `<span class="card-tag">${SafeDom.escapeHtml(t)}</span>`).join('');
+                    const safeCardTitle = SafeDom.escapeHtml(job.title || '');
+                    const safeCardSalary = SafeDom.escapeHtml(job.salary || '');
 
                     card.innerHTML = `
                         <div class="card-header" style="padding-bottom: 5px;">
-                            <h3 class="card-title" title="${job.title}">${job.title}</h3>
-                            <span class="card-salary">${job.salary}</span>
+                            <h3 class="card-title" title="${safeCardTitle}">${safeCardTitle}</h3>
+                            <span class="card-salary">${safeCardSalary}</span>
                         </div>
                         <div class="card-info" style="font-size: 13px; color: #64748b; margin-bottom: 8px;">
-                            ${job.location || ''} | ${job.experience || ''} | ${job.degree || ''}
+                            ${SafeDom.escapeHtml(job.location || '')} | ${SafeDom.escapeHtml(job.experience || '')} | ${SafeDom.escapeHtml(job.degree || '')}
                         </div>
                         <div class="card-tags" style="margin-bottom: 8px;">
                             ${tagsHtml}
@@ -3183,7 +3382,7 @@ ${text}
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: 10px; border-top: 1px solid #f1f5f9;">
                             <span style="font-size: 12px; color: #94a3b8; display: flex; align-items: center; gap: 4px;">
                                 <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
-                                ${job.updateTime || ''}
+                                ${SafeDom.escapeHtml(job.updateTime || '')}
                             </span>
                         </div>
                     `;

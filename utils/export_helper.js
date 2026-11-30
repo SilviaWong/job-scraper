@@ -86,10 +86,17 @@
             return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
         };
 
+        const escapeIcsText = (val) => String(val || '')
+            .replace(/\\/g, '\\\\')
+            .replace(/;/g, '\\;')
+            .replace(/,/g, '\\,')
+            .replace(/\r?\n/g, '\\n');
+
         const dtStart = formatIcsDate(startTime);
         const dtEnd = endTime ? formatIcsDate(endTime) : formatIcsDate(new Date(new Date(startTime).getTime() + 60 * 60 * 1000));
-        const summary = `面试【${round || '技术面'}】: ${companyName} - ${jobName}`;
-        const description = (notes || '无备注').replace(/\n/g, '\\n');
+        const summary = escapeIcsText(`面试【${round || '技术面'}】: ${companyName} - ${jobName}`);
+        const description = escapeIcsText(notes || '无备注');
+        const safeLocation = escapeIcsText(location || '线上面试 / 视频会议');
 
         const icsLines = [
             'BEGIN:VCALENDAR',
@@ -103,7 +110,7 @@
             dtEnd ? `DTEND:${dtEnd}` : '',
             `SUMMARY:${summary}`,
             `DESCRIPTION:${description}`,
-            `LOCATION:${location || '线上面试 / 视频会议'}`,
+            `LOCATION:${safeLocation}`,
             'STATUS:CONFIRMED',
             'END:VEVENT',
             'END:VCALENDAR'

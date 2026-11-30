@@ -379,7 +379,7 @@
                         ...row,
                         companyCard: currentCompData
                     };
-                    fetch('http://localhost:3000/api/job-details', {
+                    JobPilotApi.fetch('/api/job-details', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify([rowToSync])
@@ -464,7 +464,7 @@
             blacklistedCompanies = blkSet;
 
             // 尝试静默拉取看板黑名单
-            fetch('http://localhost:3000/api/blacklist')
+            JobPilotApi.fetch('/api/blacklist')
                 .then(r => r.json())
                 .then(data => {
                     const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
@@ -492,7 +492,7 @@
             newRow.platform = '51job';
             newRow.dataSource = '51job_scraped_v2';
 
-            fetch('http://localhost:3000/api/jobs', {
+            JobPilotApi.fetch('/api/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify([newRow])
@@ -582,7 +582,7 @@
                     '平台': '51job',
                     '数据来源': '51job_companies_scraped'
                 };
-                fetch('http://localhost:3000/api/companies', {
+                JobPilotApi.fetch('/api/companies', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify([companyToSync])
@@ -600,7 +600,7 @@
             sessionProcessedUrls.add(currentWaitingItem.url);
             scrapedIds.add(currentWaitingItem.jobId);
             
-            fetch(`http://localhost:3000/api/jobs/${currentWaitingItem.jobId}/status`, {
+            JobPilotApi.fetch(`/api/jobs/${currentWaitingItem.jobId}/status`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ status: 'expired' })
@@ -692,7 +692,7 @@
                             '平台': '51job',
                             '数据来源': '51job_companies_scraped'
                         };
-                        fetch('http://localhost:3000/api/companies', {
+                        JobPilotApi.fetch('/api/companies', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify([companyToSync])
@@ -1141,7 +1141,7 @@
                 const m = location.href.match(/\/(\d+)\.html/);
                 const jobId = m ? m[1] : null;
                 if (jobId) {
-                    fetch(`http://localhost:3000/api/jobs/${jobId}/status`, {
+                    JobPilotApi.fetch(`/api/jobs/${jobId}/status`, {
                         method: 'PUT',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ status: 'expired' })

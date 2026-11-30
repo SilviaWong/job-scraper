@@ -132,7 +132,7 @@
 
         // 将新增或更新的数据推送到本地服务器进行测试
         if (newRow) {
-            fetch('http://localhost:3000/api/jobs', {
+            JobPilotApi.fetch('/api/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify([newRow])
@@ -649,7 +649,7 @@
                         ...row,
                         companyCard: currentCompData
                     };
-                    fetch('http://localhost:3000/api/job-details', {
+                    JobPilotApi.fetch('/api/job-details', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify([rowToSync])
@@ -659,7 +659,7 @@
 
                     // 同步影子数据库到本地项目
                     if (cacheUpdated) {
-                        fetch('http://localhost:3000/api/zhilian-cache', {
+                        JobPilotApi.fetch('/api/zhilian-cache', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify(cache)

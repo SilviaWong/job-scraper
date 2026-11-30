@@ -59,7 +59,7 @@
             newRow.platform = 'liepin';
             newRow.dataSource = 'liepin_home_data';
 
-            fetch('http://localhost:3000/api/jobs', {
+            JobPilotApi.fetch('/api/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify([newRow])
@@ -113,7 +113,7 @@
         if (changed) {
             chrome.storage.local.set({ 'liepin_companies_db_v1': scrapedCompanies });
 
-            fetch('http://localhost:3000/api/companies', {
+            JobPilotApi.fetch('/api/companies', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(newlyAdded)

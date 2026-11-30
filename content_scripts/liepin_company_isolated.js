@@ -352,7 +352,7 @@
         });
 
         // 2. 同步到本地接口
-        fetch('http://localhost:3000/api/companies', {
+        JobPilotApi.fetch('/api/companies', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'

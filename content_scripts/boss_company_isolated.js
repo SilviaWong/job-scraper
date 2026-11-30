@@ -429,7 +429,7 @@
         });
 
         // 2. 同步推送到本地 API 服务 (SQLite/企业库)
-        fetch('http://localhost:3000/api/companies', {
+        JobPilotApi.fetch('/api/companies', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify([companyData])

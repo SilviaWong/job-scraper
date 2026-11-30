@@ -5,8 +5,10 @@
 
     let isRunning = false;
     let isAutoScroll = true;
-    let isSkipScraped = true;
+    let isSkipScraped = false;
     let isListOnlyMode = false;
+    let useNativeClick = true;
+    let safetyMode = 'safe';
     let currentList = [];
     let currentIndex = 0;
     let scrapedData = [];
@@ -22,13 +24,36 @@
     let isWaitingForDetail = false;
     let currentProcessingJobId = null;
     let jobsScrapedSinceRest = 0;
-    let nextRestLimit = getRandomInt(8, 14);
+    let nextRestLimit = getRandomInt(6, 10);
     let sessionDetailClickCount = 0;
-    let nextDeepCooldownLimit = getRandomInt(50, 65); // 每连续点击 50~65 条触发一次深度冷却并自动续抓
+    let nextDeepCooldownLimit = getRandomInt(25, 35);
     let scrollSessionInterceptedCount = 0;
     let scrollSessionHasNewJobs = false;
     let lastJobListHasMore = null;
     let lastJobListInterceptedTime = 0;
+
+    function getSafetyProfile() {
+        if (safetyMode === 'normal') {
+            return {
+                restMin: 8, restMax: 14, restMsMin: 15000, restMsMax: 28000,
+                deepMin: 40, deepMax: 55, deepMsMin: 90000, deepMsMax: 150000,
+                delayMin: 3000, delayMax: 5500
+            };
+        }
+        return {
+            restMin: 6, restMax: 10, restMsMin: 18000, restMsMax: 35000,
+            deepMin: 25, deepMax: 35, deepMsMin: 150000, deepMsMax: 240000,
+            delayMin: 5000, delayMax: 9500
+        };
+    }
+
+    function detachNativeDebugger() {
+        try {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                chrome.runtime.sendMessage({ action: 'BOSS_DEBUGGER_DETACH' }).catch(() => {});
+            }
+        } catch (e) {}
+    }
 
     function clearAllTimers() {
         if (waitTimer) {
@@ -117,7 +142,7 @@
             blacklistedCompanies = blkSet;
 
             // 尝试静默合并本地看板服务的黑名单（不阻塞主流程）
-            fetch('http://localhost:3000/api/blacklist')
+            JobPilotApi.fetch('/api/blacklist')
                 .then(r => r.json())
                 .then(data => {
                     const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
@@ -141,7 +166,7 @@
 
         // 将新增或更新的数据推送到本地服务器进行测试
         if (newRow) {
-            fetch('http://localhost:3000/api/jobs', {
+            JobPilotApi.fetch('/api/jobs', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify([newRow])
@@ -225,6 +250,7 @@
         currentProcessingJobId = null;
         currentStepToken++;
         clearAllTimers();
+        detachNativeDebugger();
 
         const msg = `🚨 风控熔断: ${reason || '检测到验证请求'}，已自动暂停！`;
         console.warn('[Boss Scraper]', msg);
@@ -236,13 +262,19 @@
         chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (request.action === 'boss_start') {
                 isAutoScroll = request.autoScroll !== false;
-                isSkipScraped = request.skipScraped !== false;
+                isSkipScraped = request.skipScraped === true;
                 isListOnlyMode = request.listOnly === true;
+                useNativeClick = request.useNativeClick !== false;
+                safetyMode = request.safetyMode === 'normal' ? 'normal' : 'safe';
                 if (!isRunning) {
+                    if (!isSkipScraped) {
+                        sessionProcessedIds.clear();
+                    }
+                    const profile = getSafetyProfile();
                     sessionDetailClickCount = 0;
-                    nextDeepCooldownLimit = getRandomInt(50, 65);
+                    nextDeepCooldownLimit = getRandomInt(profile.deepMin, profile.deepMax);
                     jobsScrapedSinceRest = 0;
-                    nextRestLimit = getRandomInt(8, 14);
+                    nextRestLimit = getRandomInt(profile.restMin, profile.restMax);
                     loadCache(() => {
                         startScraping();
                     });
@@ -253,6 +285,7 @@
                 currentProcessingJobId = null;
                 currentStepToken++;
                 clearAllTimers();
+                detachNativeDebugger();
                 notifyPopupStatus('已暂停');
             } else if (request.action === 'boss_clear') {
                 scrapedData = [];
@@ -399,6 +432,9 @@
         clearAllTimers();
 
         sessionProcessedIds.add(jobId);
+        if (currentList[currentIndex] && currentList[currentIndex].jobId === jobId) {
+            highlightJobCard(currentList[currentIndex].el, 'done');
+        }
         upsertData(jobId, row, () => {
             if (logMsg) {
                 console.log(logMsg);
@@ -601,7 +637,7 @@
                     companyCard: currentCompData
                 };
 
-                fetch('http://localhost:3000/api/job-details', {
+                JobPilotApi.fetch('/api/job-details', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify([rowToSync])
@@ -715,6 +751,83 @@
                 setTimeout(() => window.removeEventListener('click', preventNavHandler, true), 50);
             }
         }
+    }
+
+    // 优先使用 chrome.debugger 派发系统原生级点击 (isTrusted: true)，失败时无缝降级至 simulateRealClick
+    function performCardClick(element, preventLinkNav = true) {
+        if (!element) return;
+        if (!useNativeClick || typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+            simulateRealClick(element, preventLinkNav);
+            return;
+        }
+
+        let targetX = 0;
+        let targetY = 0;
+        try {
+            const rect = element.getBoundingClientRect();
+            if (rect && rect.width > 4 && rect.height > 4) {
+                targetX = Math.round(rect.left + rect.width * (0.28 + Math.random() * 0.44));
+                targetY = Math.round(rect.top + rect.height * (0.28 + Math.random() * 0.44));
+            }
+        } catch (e) {}
+
+        if (targetX <= 0 || targetY <= 0 || targetX >= window.innerWidth || targetY >= window.innerHeight) {
+            simulateRealClick(element, preventLinkNav);
+            return;
+        }
+
+        let preventNavHandler = null;
+        if (preventLinkNav) {
+            preventNavHandler = (e) => {
+                e.preventDefault();
+            };
+            window.addEventListener('click', preventNavHandler, true);
+        }
+
+        const cleanupPrevent = () => {
+            if (preventNavHandler) {
+                setTimeout(() => window.removeEventListener('click', preventNavHandler, true), 120);
+            }
+        };
+
+        try {
+            chrome.runtime.sendMessage({
+                action: 'BOSS_DEBUGGER_CLICK',
+                x: targetX,
+                y: targetY
+            }, (res) => {
+                if (chrome.runtime.lastError || !res || !res.success) {
+                    const errMsg = chrome.runtime.lastError ? chrome.runtime.lastError.message : (res && res.error);
+                    console.warn('[Boss Scraper] 原生调试点击不可用，自动降级至 DOM 模拟点击:', errMsg || 'unknown');
+                    useNativeClick = false; // 本轮后续不再重复弹窗请求 debugger
+                    cleanupPrevent();
+                    simulateRealClick(element, preventLinkNav);
+                } else {
+                    cleanupPrevent();
+                }
+            });
+        } catch (e) {
+            cleanupPrevent();
+            simulateRealClick(element, preventLinkNav);
+        }
+    }
+
+    // 模拟真人在右侧职位详情面板内向下滑动阅读 JD
+    function simulateDetailPanelScroll() {
+        try {
+            const detailScrollContainer =
+                document.querySelector('.job-detail-box .job-detail-body') ||
+                document.querySelector('.job-detail-box') ||
+                document.querySelector('.job-detail-container');
+            if (!detailScrollContainer) return;
+
+            const delta = getRandomInt(180, 380);
+            if (typeof detailScrollContainer.scrollBy === 'function') {
+                detailScrollContainer.scrollBy({ top: delta, behavior: 'smooth' });
+            } else {
+                detailScrollContainer.scrollTop += delta;
+            }
+        } catch (e) {}
     }
 
     function getDetailBoxSignature() {
@@ -924,11 +1037,24 @@
         };
     }
 
+    function highlightJobCard(el, state) {
+        if (!el || !el.style) return;
+        if (state === 'processing') {
+            el.style.outline = '2px solid #f59e0b';
+            el.style.outlineOffset = '-2px';
+            el.style.borderRadius = '8px';
+        } else if (state === 'done') {
+            el.style.outline = '2px solid #00bebd';
+            el.style.outlineOffset = '-2px';
+            el.style.borderRadius = '8px';
+        }
+    }
+
     function collectJobsFromDOM() {
         const seen = new Set();
         const list = [];
-        // 兼容不同的卡片包裹元素：.job-card-wrap, .card-area, .job-card-box
-        document.querySelectorAll('.job-card-wrap, .card-area, .job-card-box').forEach(cardWrap => {
+        // 兼容不同的卡片包裹元素：.job-card-wrap, .job-card-wrapper, .card-area, .job-card-box
+        document.querySelectorAll('.job-card-wrap, .job-card-wrapper, .card-area, .job-card-box').forEach(cardWrap => {
             const nameLink = cardWrap.querySelector('a.job-name') || cardWrap.querySelector('a[href*="/job_detail/"]');
             if (!nameLink) return;
             const href = nameLink.getAttribute('href') || '';
@@ -947,7 +1073,7 @@
                 if (!seen.has(jobId)) {
                     seen.add(jobId);
                     const jobName = cleanStr(nameLink.textContent);
-                    const cardEl = nameLink.closest('.job-card-wrap, .card-area, .job-card-box') || cardWrap;
+                    const cardEl = nameLink.closest('.job-card-wrap, .job-card-wrapper, .card-area, .job-card-box') || cardWrap;
                     const listObj = interceptedListJobs.get(jobId);
                     const compEl = cardEl.querySelector('.boss-name, .company-name, .company-info a');
                     const companyName = cleanStr(compEl?.textContent) || (listObj && listObj.brandName) || '';
@@ -1059,6 +1185,7 @@
 
         const job = currentList[currentIndex];
         refreshJobElementsIfDetached(job);
+        highlightJobCard(job.el, 'processing');
 
         const stepToken = ++currentStepToken;
         isWaitingForDetail = true;
@@ -1095,28 +1222,33 @@
 
             refreshJobElementsIfDetached(job);
 
-            // 1. 优先使用已拦截的详情数据
-            const cachedDetail = interceptedDetailJobs.get(job.jobId);
-            if (cachedDetail) {
-                console.log(`[Boss Scraper] ⚡ 命中已拦截详情 JSON: ${job.jobId}`);
-                onDetailApiCaptured(cachedDetail);
-                return;
+            // 仅在开启“跳过已抓取”时才直接命中内存详情缓存；顺序点击模式下按卡片依次真实点击获取
+            if (isSkipScraped) {
+                const cachedDetail = interceptedDetailJobs.get(job.jobId);
+                if (cachedDetail) {
+                    console.log(`[Boss Scraper] ⚡ 命中已拦截详情 JSON: ${job.jobId}`);
+                    onDetailApiCaptured(cachedDetail);
+                    return;
+                }
             }
 
-            // 2. 检查右侧详情是否刚好已经展示了当前职位（必须严格匹配 currentDetailJobId === job.jobId）
-            const currentDomDetail = extractDetailFromDOM(job.jobId, { requireStrictId: true });
-            if (currentDomDetail && (currentDomDetail['职位名称'] || currentDomDetail['职位描述'])) {
-                completeCurrentJob(
-                    job.jobId,
-                    currentDomDetail,
-                    `[Boss Scraper] ⚡ 右侧已展示该职位详情，直接读取 DOM: ${job.jobId}`
-                );
-                return;
+            // 若首张卡片右侧已默认展示详情，直接模拟阅读滚动并读取 DOM，减少一次无意义点击
+            if (currentIndex === 0) {
+                const initialDomDetail = extractDetailFromDOM(job.jobId, { requireStrictId: true });
+                if (initialDomDetail && (initialDomDetail['职位名称'] || initialDomDetail['职位描述'])) {
+                    simulateDetailPanelScroll();
+                    completeCurrentJob(
+                        job.jobId,
+                        initialDomDetail,
+                        `[Boss Scraper] ⚡ 首卡右侧已展示详情，模拟阅读并提取 DOM: ${job.jobId}`
+                    );
+                    return;
+                }
             }
 
             const preClickSignature = getDetailBoxSignature();
 
-            // 3. 拟人化点击卡片触发右侧详情加载
+            // 拟人化依次点击卡片触发右侧详情加载（优先使用硬件级原生点击，阻止 <a> 默认跳转新标签页）
             const boxEl = (job.el && job.el.matches && job.el.matches('.job-card-box'))
                 ? job.el
                 : (job.el ? job.el.querySelector('.job-card-box') : null);
@@ -1125,9 +1257,16 @@
 
             sessionDetailClickCount++;
             jobsScrapedSinceRest++;
-            simulateRealClick(clickTarget, clickTarget === job.link);
+            performCardClick(clickTarget, true);
 
-            // 阶段 1：给予充足的随机等待时间 (2.4s ~ 3.3s)，避免短时间高频连击
+            // 点击后短暂等待并模拟真人在右侧详情区向下滑动阅读 JD
+            setTimeout(() => {
+                if (isRunning && isWaitingForDetail && stepToken === currentStepToken) {
+                    simulateDetailPanelScroll();
+                }
+            }, getRandomInt(1100, 1750));
+
+            // 单次充足等待 (3.4s ~ 4.6s)，取消短时二次重点击，大幅降低频控风险
             waitTimer = setTimeout(() => {
                 if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
 
@@ -1148,68 +1287,31 @@
                     completeCurrentJob(
                         job.jobId,
                         checkDom1,
-                        `[Boss Scraper] 🎯 阶段1 DOM 捕获成功: ${job.jobId}`
+                        `[Boss Scraper] 🎯 DOM 捕获成功: ${job.jobId}`
                     );
                     return;
                 }
 
-                // 如果右侧面板内容已经发生了变化且职位名一致，直接读取 DOM，不再发起第二次点击
-                const relaxedDom1 = extractDetailFromDOM(job.jobId, {
+                const finalDom = extractDetailFromDOM(job.jobId, {
                     requireStrictId: false,
                     preClickSignature,
                     expectedJobName: job.jobName
                 });
-                if (relaxedDom1 && (relaxedDom1['职位名称'] || relaxedDom1['职位描述'])) {
+                if (finalDom && (finalDom['职位名称'] || finalDom['职位描述'])) {
                     completeCurrentJob(
                         job.jobId,
-                        relaxedDom1,
-                        `[Boss Scraper] 🎯 阶段1签名变更 DOM 捕获成功: ${job.jobId}`
+                        finalDom,
+                        `[Boss Scraper] 🎯 签名变更 DOM 捕获成功: ${job.jobId}`
                     );
-                    return;
+                } else {
+                    const cardFallback = extractCardFallback(job);
+                    completeCurrentJob(
+                        job.jobId,
+                        cardFallback,
+                        `[Boss Scraper] ⚠️ 详情未返回，使用列表+卡片基础数据兜底保存: ${job.jobId}`
+                    );
                 }
-
-                // 仅当右侧完全未响应时，才做一次温和补点（移除原先高危的裸 fetch('/wapi/zpgeek/job/detail.json')）
-                refreshJobElementsIfDetached(job);
-                const retryTarget = boxEl || job.link || job.el;
-                simulateRealClick(retryTarget, true);
-
-                // 阶段 2：等待 2.3s ~ 3.0s 后兜底保存
-                waitTimer = setTimeout(() => {
-                    if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
-
-                    const riskCheck2 = detectRiskControlDOM();
-                    if (riskCheck2) {
-                        triggerRiskControlCircuitBreaker(riskCheck2);
-                        return;
-                    }
-
-                    const checkApi2 = interceptedDetailJobs.get(job.jobId);
-                    if (checkApi2) {
-                        onDetailApiCaptured(checkApi2);
-                        return;
-                    }
-
-                    const finalDom = extractDetailFromDOM(job.jobId, {
-                        requireStrictId: false,
-                        preClickSignature,
-                        expectedJobName: job.jobName
-                    });
-                    if (finalDom && (finalDom['职位名称'] || finalDom['职位描述'])) {
-                        completeCurrentJob(
-                            job.jobId,
-                            finalDom,
-                            `[Boss Scraper] 🎯 最终 DOM 兜底成功: ${job.jobId}`
-                        );
-                    } else {
-                        const cardFallback = extractCardFallback(job);
-                        completeCurrentJob(
-                            job.jobId,
-                            cardFallback,
-                            `[Boss Scraper] ⚠️ 详情未返回，使用列表+卡片基础数据兜底保存: ${job.jobId}`
-                        );
-                    }
-                }, getRandomInt(2300, 3000));
-            }, getRandomInt(2400, 3300));
+            }, getRandomInt(3400, 4600));
 
         }, getRandomInt(600, 1100));
     }
@@ -1220,6 +1322,7 @@
         isWaitingForDetail = false;
         currentProcessingJobId = null;
         const stepToken = ++currentStepToken;
+        const profile = getSafetyProfile();
 
         const riskReason = detectRiskControlDOM();
         if (riskReason) {
@@ -1235,6 +1338,7 @@
                 if (isAutoScroll) {
                     loadMoreByScroll();
                 } else {
+                    detachNativeDebugger();
                     alert('🎉 本批职位全部抓完！');
                     isRunning = false;
                     notifyPopupStatus('完毕');
@@ -1246,6 +1350,7 @@
 
         // 如果当前列表已经到底且未开启自动翻页，直接结束，无需等待冷却
         if (currentIndex >= currentList.length && !isAutoScroll) {
+            detachNativeDebugger();
             alert('🎉 本批职位全部抓完！');
             isRunning = false;
             notifyPopupStatus('完毕');
@@ -1259,15 +1364,15 @@
             return;
         }
 
-        // 全自动深度冷却续抓：每连续真实点击满 50~65 条，自动进行 90~150 秒深度冷却，随后自动清零继续抓取
+        // 全自动深度冷却续抓
         if (sessionDetailClickCount >= nextDeepCooldownLimit) {
             const reachedCount = sessionDetailClickCount;
             sessionDetailClickCount = 0;
-            nextDeepCooldownLimit = getRandomInt(50, 65);
+            nextDeepCooldownLimit = getRandomInt(profile.deepMin, profile.deepMax);
             jobsScrapedSinceRest = 0;
-            nextRestLimit = getRandomInt(8, 14);
+            nextRestLimit = getRandomInt(profile.restMin, profile.restMax);
 
-            const cooldownMs = getRandomInt(90000, 150000);
+            const cooldownMs = getRandomInt(profile.deepMsMin, profile.deepMsMax);
             let remainingSec = Math.ceil(cooldownMs / 1000);
 
             showToast(`🧊 已连续抓取 ${reachedCount} 条，进入 ${remainingSec}s 深度冷却，倒计时结束后将自动继续！`, 6000, '#0284c7');
@@ -1293,11 +1398,11 @@
             return;
         }
 
-        // 分批疲劳长休眠：每点击 8~14 个职位详情，自动进行一次 15~28 秒的阶段性长休息
+        // 分批疲劳长休眠
         if (jobsScrapedSinceRest >= nextRestLimit) {
             jobsScrapedSinceRest = 0;
-            nextRestLimit = getRandomInt(8, 14);
-            const restMs = getRandomInt(15000, 28000);
+            nextRestLimit = getRandomInt(profile.restMin, profile.restMax);
+            const restMs = getRandomInt(profile.restMsMin, profile.restMsMax);
             let remainingSec = Math.ceil(restMs / 1000);
 
             notifyPopupStatus(`☕ 防风控阶段休眠中 (${remainingSec}s)...`);
@@ -1327,10 +1432,10 @@
             return;
         }
 
-        // 拟人化阅读节奏：基础 2.6s~5.2s，20% 概率触发一次深读停顿 (+1.5s~3.2s)
-        let delay = getRandomInt(2600, 5200);
-        if (Math.random() < 0.2) {
-            delay += getRandomInt(1500, 3200);
+        // 拟人化阅读节奏：安全档 5.0~9.5s / 常规档 3.0~5.5s，25% 概率触发深读停顿
+        let delay = getRandomInt(profile.delayMin, profile.delayMax);
+        if (Math.random() < 0.25) {
+            delay += getRandomInt(1800, 3600);
         }
         notifyPopupStatus(`安全休眠 ${(delay / 1000).toFixed(1)}s (距小休 ${Math.max(1, nextRestLimit - jobsScrapedSinceRest)} 条 / 距大休 ${Math.max(1, nextDeepCooldownLimit - sessionDetailClickCount)} 条)`);
         waitTimer = setTimeout(proceedAfterDelay, delay);
@@ -1423,6 +1528,7 @@
             const isBottom = (window.innerHeight + window.scrollY) >= (document.documentElement.scrollHeight - 150);
             if (tries >= 16 && (isBottom || lastJobListHasMore === false || tries >= 22)) {
                 clearAllTimers();
+                detachNativeDebugger();
                 console.log(`[Boss Scraper] 全部抓取完成判定触发: 经过 ${tries} 次滚动未再发现待抓新职位卡片`);
                 alert(`🎉 抓取完毕！页面已触底且未发现更多待抓新职位，共缓存 ${scrapedData.length} 条数据。`);
                 isRunning = false;
@@ -1716,7 +1822,7 @@
                         }))
                     };
 
-                    const resp = await fetch('http://localhost:3000/api/blacklist', {
+                    const resp = await JobPilotApi.fetch('/api/blacklist', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)

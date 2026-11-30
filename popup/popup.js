@@ -6,6 +6,42 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnStartUnified = document.getElementById('btn-start-unified');
     const btnStopUnified = document.getElementById('btn-stop-unified');
     const checkAutoScroll = document.getElementById('unified-auto-scroll');
+    const checkSkipScraped = document.getElementById('unified-skip-scraped');
+
+    if (checkSkipScraped) {
+        chrome.storage.local.get(['unified_skip_scraped'], (res) => {
+            if (!chrome.runtime.lastError && typeof res.unified_skip_scraped === 'boolean') {
+                checkSkipScraped.checked = res.unified_skip_scraped;
+            }
+        });
+        checkSkipScraped.addEventListener('change', () => {
+            chrome.storage.local.set({ unified_skip_scraped: checkSkipScraped.checked });
+        });
+    }
+
+    const checkBossNativeClick = document.getElementById('boss-native-click');
+    const selectBossSafetyMode = document.getElementById('boss-safety-mode');
+    if (checkBossNativeClick || selectBossSafetyMode) {
+        chrome.storage.local.get(['boss_native_click', 'boss_safety_mode'], (res) => {
+            if (chrome.runtime.lastError) return;
+            if (checkBossNativeClick && typeof res.boss_native_click === 'boolean') {
+                checkBossNativeClick.checked = res.boss_native_click;
+            }
+            if (selectBossSafetyMode && res.boss_safety_mode) {
+                selectBossSafetyMode.value = res.boss_safety_mode;
+            }
+        });
+        if (checkBossNativeClick) {
+            checkBossNativeClick.addEventListener('change', () => {
+                chrome.storage.local.set({ boss_native_click: checkBossNativeClick.checked });
+            });
+        }
+        if (selectBossSafetyMode) {
+            selectBossSafetyMode.addEventListener('change', () => {
+                chrome.storage.local.set({ boss_safety_mode: selectBossSafetyMode.value });
+            });
+        }
+    }
 
     let currentPlatform = null; // 'boss', '51job', 'liepin', 'zhilian'
     let currentTabId = null;
@@ -164,9 +200,21 @@ document.addEventListener('DOMContentLoaded', () => {
             if (bossListOnlyContainer) {
                 bossListOnlyContainer.style.display = ((platform === 'boss' || platform === '51job') && !isCompanyPage) ? 'block' : 'none';
             }
+            const bossNativeClickContainer = document.getElementById('boss-native-click-container');
+            const bossSafetyModeContainer = document.getElementById('boss-safety-mode-container');
+            if (bossNativeClickContainer) {
+                bossNativeClickContainer.style.display = (platform === 'boss' && !isCompanyPage) ? 'block' : 'none';
+            }
+            if (bossSafetyModeContainer) {
+                bossSafetyModeContainer.style.display = (platform === 'boss' && !isCompanyPage) ? 'block' : 'none';
+            }
         } else {
             if (openModeContainer) openModeContainer.style.display = 'none';
             if (bossListOnlyContainer) bossListOnlyContainer.style.display = 'none';
+            const bossNativeClickContainer = document.getElementById('boss-native-click-container');
+            const bossSafetyModeContainer = document.getElementById('boss-safety-mode-container');
+            if (bossNativeClickContainer) bossNativeClickContainer.style.display = 'none';
+            if (bossSafetyModeContainer) bossSafetyModeContainer.style.display = 'none';
         }
 
         // Load count
@@ -231,7 +279,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const compAction = currentPlatform === 'boss' ? 'boss_scrape_company' : 'liepin_company_scrape';
                 unifiedStatus.textContent = '状态: 正在抓取公司详情...';
                 unifiedStatus.className = 'status running';
-                chrome.tabs.sendMessage(currentTabId, { action: compAction }, (res) => {
+                chrome.tabs.sendMessage(currentTabId, { action: compAction }).then(() => {
                     setTimeout(() => {
                         unifiedStatus.textContent = '状态: 公司抓取完成';
                         unifiedStatus.className = 'status idle';
@@ -248,7 +296,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const singleAction = platformConfig[currentPlatform].singleAction;
                 unifiedStatus.textContent = '状态: 正在抓取当前职位...';
                 unifiedStatus.className = 'status running';
-                chrome.tabs.sendMessage(currentTabId, { action: singleAction }, (res) => {
+                chrome.tabs.sendMessage(currentTabId, { action: singleAction }).then(() => {
                     setTimeout(() => {
                         unifiedStatus.textContent = '状态: 抓取完成';
                         unifiedStatus.className = 'status idle';
@@ -271,13 +319,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const openMode = openModeSelect ? openModeSelect.value : 'iframe';
         const skipScrapedCheck = document.getElementById('unified-skip-scraped');
         const bossListOnlyCheck = document.getElementById('boss-list-only');
+        const bossNativeClickCheck = document.getElementById('boss-native-click');
+        const bossSafetyModeSelect = document.getElementById('boss-safety-mode');
         
         chrome.tabs.sendMessage(currentTabId, {
             action: targetAction,
             autoScroll: checkAutoScroll ? checkAutoScroll.checked : true,
             openMode: openMode,
-            skipScraped: skipScrapedCheck ? skipScrapedCheck.checked : true,
-            listOnly: bossListOnlyCheck ? bossListOnlyCheck.checked : false
+            skipScraped: skipScrapedCheck ? skipScrapedCheck.checked : false,
+            listOnly: bossListOnlyCheck ? bossListOnlyCheck.checked : false,
+            useNativeClick: bossNativeClickCheck ? bossNativeClickCheck.checked : true,
+            safetyMode: bossSafetyModeSelect ? bossSafetyModeSelect.value : 'safe'
         }).catch(() => {
             alert('无法连接到网页插件，请先刷新网页 (F5) 后再试！');
             btnStartUnified.disabled = false;
