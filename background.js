@@ -36,28 +36,31 @@ async function setPlatformTabState(platform, patch) {
 }
 
 async function setAutoCloseTab(platform, tabId, delayMs) {
-  const key = `${platform}_auto_close_tabs`;
-  const map = await getSessionMap(key);
-  map[String(tabId)] = delayMs;
-  await setSessionMap(key, map);
+  const k = String(tabId);
+  for (const key of [`${platform}_auto_close_tabs`, 'generic_auto_close_tabs']) {
+    const map = await getSessionMap(key);
+    map[k] = delayMs;
+    await setSessionMap(key, map);
+  }
 }
 
 async function consumeAutoCloseTab(platform, tabId) {
-  const key = `${platform}_auto_close_tabs`;
-  const map = await getSessionMap(key);
   const k = String(tabId);
-  if (Object.prototype.hasOwnProperty.call(map, k)) {
-    const delay = map[k];
-    delete map[k];
-    await setSessionMap(key, map);
-    return delay;
+  let delay = null;
+  for (const key of [`${platform}_auto_close_tabs`, 'generic_auto_close_tabs']) {
+    const map = await getSessionMap(key);
+    if (Object.prototype.hasOwnProperty.call(map, k)) {
+      if (delay === null) delay = map[k];
+      delete map[k];
+      await setSessionMap(key, map);
+    }
   }
-  return null;
+  return delay;
 }
 
 async function deleteTabFromSessionMaps(tabId) {
   const k = String(tabId);
-  for (const key of ['boss_auto_close_tabs', '51job_auto_close_tabs', 'attached_debugger_tabs']) {
+  for (const key of ['boss_auto_close_tabs', '51job_auto_close_tabs', 'generic_auto_close_tabs', 'attached_debugger_tabs']) {
     const map = await getSessionMap(key);
     if (Object.prototype.hasOwnProperty.call(map, k)) {
       delete map[k];
@@ -557,16 +560,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'BOSS_OPEN_TAB') {
     openPlatformTab('boss', request, sender, { minDelay: 2500, maxDelay: 5000, trackAutoClose: true, trackActive: false })
       .then(sendResponse)
-      .catch(() => sendResponse({ success: false }));
+      .catch((err) => {
+        console.error('[JobScraper] BOSS_OPEN_TAB 执行失败:', err);
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err) });
+      });
     return true;
   }
-  if (request.action === 'check_boss_auto_close') {
+  if (request.action === 'check_boss_auto_close' || request.action === 'check_tab_auto_close') {
     const tabId = sender.tab ? sender.tab.id : null;
     if (!tabId) {
       sendResponse({ autoClose: false });
       return false;
     }
-    consumeAutoCloseTab('boss', tabId)
+    const plat = request.action === 'check_boss_auto_close' ? 'boss' : 'generic';
+    consumeAutoCloseTab(plat, tabId)
       .then((closeDelay) => sendResponse(closeDelay !== null ? { autoClose: true, closeDelay } : { autoClose: false }))
       .catch(() => sendResponse({ autoClose: false }));
     return true;
@@ -577,6 +584,46 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
     sendResponse({ success: true });
     return false;
+  }
+
+  // ----------- 职位详情实时回传 & 风控熔断通知 -----------
+  if (request.action === 'JOB_DETAIL_SYNCED') {
+    handleJobDetailSyncedEvent(request.payload || {})
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
+  }
+  if (request.action === 'JOB_DETAIL_RISK_ALERT') {
+    handleJobDetailRiskAlert(request.payload || {})
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
+  }
+
+  // ----------- 后台定时全量循环保鲜调度 -----------
+  if (request.action === 'AUTO_CYCLE_GET_STATE') {
+    getAutoCycleFullState()
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CYCLE_UPDATE_CONFIG') {
+    updateAutoCycleConfig(request.payload || {})
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CYCLE_RESUME_PLATFORM') {
+    resumeAutoCyclePlatform((request.payload && request.payload.platform) || '')
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CYCLE_RUN_NOW') {
+    runAutoCycleTick(true)
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
   }
 
   // ----------- Boss 直聘：chrome.debugger 硬件级原生点击 (isTrusted: true) -----------
@@ -795,4 +842,336 @@ async function handleAiStream(port, request, abortSignal) {
       resultText: accumulatedText
     });
   }
+}
+
+
+// ==========================================
+// 实时事件广播 & 后台定时全量循环保鲜调度器 (chrome.alarms)
+// ==========================================
+const AUTO_CYCLE_ALARM_NAME = 'jobpilot_auto_cycle';
+const AUTO_CYCLE_CONFIG_KEY = 'auto_cycle_config';
+const AUTO_CYCLE_STATE_KEY = 'auto_cycle_state';
+
+const DEFAULT_AUTO_CYCLE_CONFIG = {
+  enabled: false,
+  platforms: ['Boss直聘', '猎聘', '智联', '51job'],
+  intervalMinutes: 30,
+  batchSize: 3,
+  cycleDays: 7,
+  activeStartHour: 9,
+  activeEndHour: 22,
+  pausedPlatforms: {}
+};
+
+function getTodayDateKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getDefaultAutoCycleState() {
+  return {
+    todayDate: getTodayDateKey(),
+    todayTriggered: 0,
+    todayActive: 0,
+    todayExpired: 0,
+    lastRunAt: null,
+    lastPlatform: '',
+    lastTriggeredCount: 0,
+    lastMessage: '尚未启动',
+    platformCursor: 0
+  };
+}
+
+async function getAutoCycleConfig() {
+  try {
+    const res = await chrome.storage.local.get([AUTO_CYCLE_CONFIG_KEY]);
+    const saved = (res && res[AUTO_CYCLE_CONFIG_KEY] && typeof res[AUTO_CYCLE_CONFIG_KEY] === 'object')
+      ? res[AUTO_CYCLE_CONFIG_KEY]
+      : {};
+    return {
+      ...DEFAULT_AUTO_CYCLE_CONFIG,
+      ...saved,
+      platforms: Array.isArray(saved.platforms) ? saved.platforms : DEFAULT_AUTO_CYCLE_CONFIG.platforms,
+      pausedPlatforms: (saved.pausedPlatforms && typeof saved.pausedPlatforms === 'object') ? saved.pausedPlatforms : {}
+    };
+  } catch (e) {
+    return { ...DEFAULT_AUTO_CYCLE_CONFIG };
+  }
+}
+
+async function getAutoCycleState() {
+  try {
+    const res = await chrome.storage.local.get([AUTO_CYCLE_STATE_KEY]);
+    const saved = (res && res[AUTO_CYCLE_STATE_KEY] && typeof res[AUTO_CYCLE_STATE_KEY] === 'object')
+      ? res[AUTO_CYCLE_STATE_KEY]
+      : {};
+    const today = getTodayDateKey();
+    const base = { ...getDefaultAutoCycleState(), ...saved };
+    if (base.todayDate !== today) {
+      base.todayDate = today;
+      base.todayTriggered = 0;
+      base.todayActive = 0;
+      base.todayExpired = 0;
+    }
+    return base;
+  } catch (e) {
+    return getDefaultAutoCycleState();
+  }
+}
+
+async function saveAutoCycleState(state) {
+  try {
+    await chrome.storage.local.set({ [AUTO_CYCLE_STATE_KEY]: state });
+  } catch (e) {}
+}
+
+async function getAutoCycleFullState() {
+  const [config, state] = await Promise.all([getAutoCycleConfig(), getAutoCycleState()]);
+  return { config, state };
+}
+
+async function broadcastToDashboardTabs(eventType, payload) {
+  if (!chrome.tabs || !chrome.tabs.query) return;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['http://localhost/*', 'http://127.0.0.1/*', 'https://job-dashboard-bgr.pages.dev/*']
+    });
+    for (const tab of tabs) {
+      if (tab && tab.id) {
+        chrome.tabs.sendMessage(tab.id, {
+          action: 'DASHBOARD_EXT_EVENT',
+          eventType,
+          payload
+        }).catch(() => {});
+      }
+    }
+  } catch (e) {}
+}
+
+async function syncAutoCycleAlarm(config) {
+  if (!chrome.alarms) return;
+  try {
+    await chrome.alarms.clear(AUTO_CYCLE_ALARM_NAME);
+    if (config && config.enabled) {
+      const periodInMinutes = Math.max(5, Math.min(240, Number(config.intervalMinutes) || 30));
+      chrome.alarms.create(AUTO_CYCLE_ALARM_NAME, {
+        delayInMinutes: 1,
+        periodInMinutes
+      });
+    }
+  } catch (e) {
+    console.warn('[JobScraper] 同步定时循环闹钟失败:', e);
+  }
+}
+
+async function updateAutoCycleConfig(patch) {
+  const current = await getAutoCycleConfig();
+  const next = {
+    ...current,
+    ...(patch || {}),
+    platforms: Array.isArray(patch?.platforms) ? patch.platforms : current.platforms,
+    intervalMinutes: Math.max(5, Math.min(240, Number(patch?.intervalMinutes ?? current.intervalMinutes) || 30)),
+    batchSize: Math.max(1, Math.min(20, Number(patch?.batchSize ?? current.batchSize) || 3)),
+    cycleDays: Math.max(0, Math.min(90, Number(patch?.cycleDays ?? current.cycleDays) || 7)),
+    activeStartHour: Math.max(0, Math.min(23, Number(patch?.activeStartHour ?? current.activeStartHour))),
+    activeEndHour: Math.max(0, Math.min(23, Number(patch?.activeEndHour ?? current.activeEndHour))),
+    pausedPlatforms: (patch?.pausedPlatforms && typeof patch.pausedPlatforms === 'object')
+      ? patch.pausedPlatforms
+      : current.pausedPlatforms
+  };
+  await chrome.storage.local.set({ [AUTO_CYCLE_CONFIG_KEY]: next });
+  await syncAutoCycleAlarm(next);
+  const state = await getAutoCycleState();
+  await broadcastToDashboardTabs('AUTO_CYCLE_STATE_CHANGED', { config: next, state });
+  return { config: next, state };
+}
+
+async function resumeAutoCyclePlatform(platform) {
+  const current = await getAutoCycleConfig();
+  const paused = { ...(current.pausedPlatforms || {}) };
+  if (platform) {
+    delete paused[platform];
+  } else {
+    Object.keys(paused).forEach((k) => delete paused[k]);
+  }
+  return await updateAutoCycleConfig({ pausedPlatforms: paused });
+}
+
+async function handleJobDetailSyncedEvent(payload) {
+  const state = await getAutoCycleState();
+  if (payload && payload.serverSynced) {
+    if (payload.isExpired) {
+      state.todayExpired = (state.todayExpired || 0) + 1;
+    } else {
+      state.todayActive = (state.todayActive || 0) + 1;
+    }
+    await saveAutoCycleState(state);
+  }
+  await broadcastToDashboardTabs('JOB_DETAIL_SYNCED', payload);
+}
+
+async function handleJobDetailRiskAlert(payload) {
+  const platform = (payload && payload.platform) || '未知平台';
+  const reason = (payload && payload.reason) || '检测到风控/验证码';
+
+  // 若启用了自动循环，自动对该平台实施单平台熔断，不连累其它平台
+  const config = await getAutoCycleConfig();
+  const paused = { ...(config.pausedPlatforms || {}) };
+  paused[platform] = {
+    reason,
+    pausedAt: new Date().toISOString()
+  };
+  await chrome.storage.local.set({
+    [AUTO_CYCLE_CONFIG_KEY]: { ...config, pausedPlatforms: paused }
+  });
+
+  // 弹出桌面通知提醒
+  if (chrome.notifications && chrome.notifications.create) {
+    try {
+      chrome.notifications.create(`risk_${platform}_${Date.now()}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon128.png',
+        title: `🚨 ${platform} 触发风控，已自动暂停保鲜`,
+        message: `${reason}。请手动完成验证后，在看板中恢复该平台。`
+      });
+    } catch (e) {}
+  }
+
+  await broadcastToDashboardTabs('JOB_DETAIL_RISK_ALERT', { platform, reason, url: payload?.url || '' });
+}
+
+let isAutoCycleRunningNow = false;
+
+async function runAutoCycleTick(manualTrigger = false) {
+  if (isAutoCycleRunningNow) {
+    const full = await getAutoCycleFullState();
+    return { ...full, skipped: 'busy' };
+  }
+  isAutoCycleRunningNow = true;
+  try {
+    const config = await getAutoCycleConfig();
+    const state = await getAutoCycleState();
+
+    if (!manualTrigger && !config.enabled) {
+      return { config, state, skipped: 'disabled' };
+    }
+
+    const hour = new Date().getHours();
+    if (!manualTrigger) {
+      const inWindow = config.activeStartHour <= config.activeEndHour
+        ? (hour >= config.activeStartHour && hour <= config.activeEndHour)
+        : (hour >= config.activeStartHour || hour <= config.activeEndHour);
+      if (!inWindow) {
+        return { config, state, skipped: 'outside_active_hours' };
+      }
+    }
+
+    const activePlatforms = (config.platforms || []).filter((p) => !config.pausedPlatforms || !config.pausedPlatforms[p]);
+    if (activePlatforms.length === 0) {
+      state.lastRunAt = new Date().toISOString();
+      state.lastMessage = '所有已选平台均处于风控暂停状态或未选择平台';
+      await saveAutoCycleState(state);
+      await broadcastToDashboardTabs('AUTO_CYCLE_STATE_CHANGED', { config, state });
+      return { config, state, triggered: 0 };
+    }
+
+    const apiBase = await getConfiguredApiBase();
+    const startIdx = (state.platformCursor || 0) % activePlatforms.length;
+    let selectedPlatform = '';
+    let jobsToOpen = [];
+
+    // 轮流尝试各未暂停平台，找到首个仍有待更新职位的平台
+    for (let offset = 0; offset < activePlatforms.length; offset++) {
+      const idx = (startIdx + offset) % activePlatforms.length;
+      const plat = activePlatforms[idx];
+      try {
+        const q = new URLSearchParams({
+          platform: plat,
+          cycleDays: String(config.cycleDays ?? 7),
+          limit: String(config.batchSize || 3)
+        });
+        const resp = await fetch(`${apiBase}/api/jobs/refresh-queue?${q.toString()}`);
+        if (!resp.ok) continue;
+        const json = await resp.json();
+        if (json && json.success && json.data && Array.isArray(json.data.jobs) && json.data.jobs.length > 0) {
+          selectedPlatform = plat;
+          jobsToOpen = json.data.jobs;
+          state.platformCursor = (idx + 1) % activePlatforms.length;
+          break;
+        }
+      } catch (err) {
+        state.lastRunAt = new Date().toISOString();
+        state.lastMessage = `无法连接本地看板服务 (${apiBase})`;
+        await saveAutoCycleState(state);
+        await broadcastToDashboardTabs('AUTO_CYCLE_STATE_CHANGED', { config, state });
+        return { config, state, triggered: 0, error: err && err.message ? err.message : String(err) };
+      }
+    }
+
+    if (jobsToOpen.length === 0) {
+      state.lastRunAt = new Date().toISOString();
+      state.lastTriggeredCount = 0;
+      state.lastMessage = `本周期 (${config.cycleDays}天) 内所选平台均已完成全量核验`;
+      await saveAutoCycleState(state);
+      await broadcastToDashboardTabs('AUTO_CYCLE_STATE_CHANGED', { config, state });
+      return { config, state, triggered: 0 };
+    }
+
+    let openedCount = 0;
+    for (let i = 0; i < jobsToOpen.length; i++) {
+      // 每条打开前重查是否刚刚命中风控熔断
+      const latestCfg = await getAutoCycleConfig();
+      if (latestCfg.pausedPlatforms && latestCfg.pausedPlatforms[selectedPlatform]) {
+        break;
+      }
+      const job = jobsToOpen[i];
+      if (!job || !job.jobUrl || !isAllowedJobBoardUrl(job.jobUrl)) continue;
+
+      const closeDelay = Math.floor(Math.random() * (4500 - 2500 + 1)) + 2500;
+      const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
+      if (tab && tab.id) {
+        await setAutoCloseTab('generic', tab.id, closeDelay);
+        openedCount++;
+      }
+
+      if (i < jobsToOpen.length - 1) {
+        const gap = Math.floor(Math.random() * (7000 - 4000 + 1)) + 4000;
+        await sleepMs(gap);
+      }
+    }
+
+    state.lastRunAt = new Date().toISOString();
+    state.lastPlatform = selectedPlatform;
+    state.lastTriggeredCount = openedCount;
+    state.todayTriggered = (state.todayTriggered || 0) + openedCount;
+    state.lastMessage = `已静默触发 ${selectedPlatform} ${openedCount} 个岗位核验`;
+    await saveAutoCycleState(state);
+    await broadcastToDashboardTabs('AUTO_CYCLE_STATE_CHANGED', { config, state });
+    return { config, state, triggered: openedCount, platform: selectedPlatform };
+  } finally {
+    isAutoCycleRunningNow = false;
+  }
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === AUTO_CYCLE_ALARM_NAME) {
+      runAutoCycleTick(false).catch((err) => console.error('[JobScraper] 定时循环执行失败:', err));
+    }
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    getAutoCycleConfig().then(syncAutoCycleAlarm).catch(() => {});
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    getAutoCycleConfig().then(syncAutoCycleAlarm).catch(() => {});
+  });
 }

@@ -384,104 +384,158 @@
         };
     }
 
-    // --- 保存详情至 liepin_single_details 影子库与企业库 ---
-    function saveLiepinSingleDetail(row, hotCompanies = [], isSilent = false) {
+    // --- 保存详情至 liepin_single_details 影子库与企业库（服务端同步与本地存储解耦） ---
+    async function saveLiepinSingleDetail(row, hotCompanies = [], isSilent = false) {
         const jobId = row['职位ID'];
-        chrome.storage.local.get(['liepin_single_details', 'liepin_companies_db_v1'], (res) => {
-            const list = res.liepin_single_details || [];
-            const idx = list.findIndex(item => item['职位ID'] === jobId);
-            if (idx >= 0) {
-                list[idx] = row;
-            } else {
-                list.push(row);
+        const cId = row['公司ID'];
+        const cFullName = row['公司全称'] || row['公司名称'];
+        const nowStr = new Date().toLocaleString();
+
+        let currentCompData = null;
+        if (cId || cFullName) {
+            currentCompData = {
+                compId: cId || '',
+                '公司ID': cId || '',
+                compName: row['公司名称'] || '',
+                '公司名称': row['公司名称'] || '',
+                compFullName: cFullName || '',
+                '公司全称': cFullName || '',
+                compIndustry: row['公司行业'] || '',
+                '公司行业': row['公司行业'] || '',
+                compScale: row['公司规模'] || '',
+                '公司规模': row['公司规模'] || '',
+                compType: row['企业类型'] || '',
+                '企业类型': row['企业类型'] || '',
+                compAddress: row['详细完整地址'] || '',
+                '详细完整地址': row['详细完整地址'] || '',
+                platform: 'liepin',
+                '平台': 'liepin',
+                sourcePlatform: '猎聘',
+                dataSource: 'liepin_single_details_company_card',
+                '数据来源': 'liepin_single_details_company_card',
+                '抓取时间': row['抓取时间'] || nowStr,
+                updateTime: nowStr
+            };
+        }
+
+        const rowToSync = {
+            ...row,
+            companyCard: currentCompData
+        };
+
+        const serverSyncPromise = (async () => {
+            if (typeof JobPilotApi === 'undefined' || typeof JobPilotApi.fetch !== 'function') {
+                return { synced: false, error: 'JobPilotApi 不可用' };
             }
-
-            // 同步企业库
-            let compList = res.liepin_companies_db_v1 || [];
-            const newlyAddedComps = [];
-            const cId = row['公司ID'];
-            const cFullName = row['公司全称'] || row['公司名称'];
-
-            let currentCompData = null;
-            if (cId || cFullName) {
-                const compData = {
-                    compId: cId || '',
-                    '公司ID': cId || '',
-                    compName: row['公司名称'] || '',
-                    '公司名称': row['公司名称'] || '',
-                    compFullName: cFullName || '',
-                    '公司全称': cFullName || '',
-                    compIndustry: row['公司行业'] || '',
-                    '公司行业': row['公司行业'] || '',
-                    compScale: row['公司规模'] || '',
-                    '公司规模': row['公司规模'] || '',
-                    compType: row['企业类型'] || '',
-                    '企业类型': row['企业类型'] || '',
-                    compAddress: row['详细完整地址'] || '',
-                    '详细完整地址': row['详细完整地址'] || '',
-                    platform: 'liepin',
-                    '平台': 'liepin',
-                    sourcePlatform: '猎聘',
-                    dataSource: 'liepin_single_details_company_card',
-                    '数据来源': 'liepin_single_details_company_card',
-                    '抓取时间': row['抓取时间'] || new Date().toLocaleString(),
-                    updateTime: new Date().toLocaleString()
-                };
-                currentCompData = compData;
-                const cIdx = compList.findIndex(c => (cId && String(c.compId) === String(cId)) || (!cId && (c.compFullName === cFullName || c.compName === cFullName)));
-                if (cIdx >= 0) {
-                    compList[cIdx] = { ...compList[cIdx], ...compData };
-                } else {
-                    compData.createTime = compData.updateTime;
-                    compList.push(compData);
-                    newlyAddedComps.push(compData);
+            try {
+                const resp = await JobPilotApi.fetch('/api/job-details', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify([rowToSync])
+                });
+                let data = null;
+                try { data = await resp.json(); } catch (e) {}
+                if (!resp.ok || (data && data.success === false)) {
+                    return { synced: false, error: (data && (data.error || data.message)) || `HTTP ${resp.status}` };
                 }
+                return { synced: true, data };
+            } catch (err) {
+                console.log('[Liepin Scraper] Local server single detail sync failed:', err);
+                return { synced: false, error: err && err.message ? err.message : String(err) };
             }
+        })();
 
-            if (hotCompanies && hotCompanies.length > 0) {
-                hotCompanies.forEach(h => {
-                    if (h.compId && !compList.some(c => String(c.compId) === String(h.compId))) {
-                        const hotData = {
-                            compId: String(h.compId),
-                            compName: h.compName,
-                            compFullName: h.compName,
-                            compLink: h.compLink,
-                            platform: 'liepin',
-                            dataSource: 'liepin_companies_db_v1',
-                            '平台': 'liepin',
-                            '数据来源': 'liepin_companies_db_v1',
-                            createTime: new Date().toLocaleString(),
-                            updateTime: new Date().toLocaleString()
-                        };
-                        compList.push(hotData);
-                        newlyAddedComps.push(hotData);
+        const storageSavePromise = new Promise((resolve) => {
+            let settled = false;
+            const done = (r) => { if (!settled) { settled = true; clearTimeout(tid); resolve(r); } };
+            const tid = setTimeout(() => done({ saved: false, error: 'timeout' }), 6000);
+            try {
+                chrome.storage.local.get(['liepin_single_details', 'liepin_companies_db_v1'], (res) => {
+                    if (chrome.runtime && chrome.runtime.lastError) {
+                        done({ saved: false, error: chrome.runtime.lastError.message });
+                        return;
+                    }
+                    try {
+                        const safeRes = (res && typeof res === 'object') ? res : {};
+                        const list = Array.isArray(safeRes.liepin_single_details) ? safeRes.liepin_single_details : [];
+                        const idx = list.findIndex(item => item && item['职位ID'] === jobId);
+                        if (idx >= 0) {
+                            list[idx] = row;
+                        } else {
+                            list.push(row);
+                        }
+
+                        let compList = Array.isArray(safeRes.liepin_companies_db_v1) ? safeRes.liepin_companies_db_v1 : [];
+                        if (currentCompData) {
+                            const cIdx = compList.findIndex(c => c && ((cId && String(c.compId) === String(cId)) || (!cId && (c.compFullName === cFullName || c.compName === cFullName))));
+                            if (cIdx >= 0) {
+                                compList[cIdx] = { ...compList[cIdx], ...currentCompData };
+                            } else {
+                                compList.push({ ...currentCompData, createTime: nowStr });
+                            }
+                        }
+
+                        if (hotCompanies && hotCompanies.length > 0) {
+                            hotCompanies.forEach(h => {
+                                if (h.compId && !compList.some(c => c && String(c.compId) === String(h.compId))) {
+                                    compList.push({
+                                        compId: String(h.compId),
+                                        compName: h.compName,
+                                        compFullName: h.compName,
+                                        compLink: h.compLink,
+                                        platform: 'liepin',
+                                        dataSource: 'liepin_companies_db_v1',
+                                        '平台': 'liepin',
+                                        '数据来源': 'liepin_companies_db_v1',
+                                        createTime: nowStr,
+                                        updateTime: nowStr
+                                    });
+                                }
+                            });
+                        }
+
+                        chrome.storage.local.set({
+                            'liepin_single_details': list,
+                            'liepin_companies_db_v1': compList
+                        }, () => {
+                            done({ saved: !(chrome.runtime && chrome.runtime.lastError) });
+                        });
+                    } catch (innerErr) {
+                        done({ saved: false, error: innerErr.message });
                     }
                 });
+            } catch (outerErr) {
+                done({ saved: false, error: outerErr.message });
             }
-
-            chrome.storage.local.set({
-                'liepin_single_details': list,
-                'liepin_companies_db_v1': compList
-            }, () => {
-                if (!isSilent) {
-                    showToast('✅ 猎聘职位详情已自动抓取，关键数据已同步至主库！');
-                }
-                console.log(`[Liepin Scraper] 职位详情已保存到 liepin_single_details: ${row['职位名称']} (${jobId})`);
-            });
-
-            // 同步职位详情到本地服务器（同时挂载独立的纯净企业卡片数据 companyCard，供服务端写入 Company.rawData3）
-            const rowToSync = {
-                ...row,
-                companyCard: currentCompData
-            };
-            JobPilotApi.fetch('/api/job-details', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify([rowToSync])
-            }).catch(err => {
-                console.log('[Liepin Scraper] Local server single detail sync failed (expected if not running):', err);
-            });
         });
+
+        const [serverResult] = await Promise.all([serverSyncPromise, storageSavePromise]);
+
+        if (!isSilent) {
+            showToast(serverResult.synced ? '✅ 猎聘职位详情已自动抓取并同步至本地看板！' : '⚠️ 猎聘详情已抓取，但本地看板同步失败');
+        }
+        const isExpired = Boolean(
+            (serverResult.data && serverResult.data.stats && serverResult.data.stats.expiredCount > 0) ||
+            row.isClosed ||
+            (!row['公司全称'] && !row['职位名称'] && !row['公司名称']) ||
+            /职位已关闭|职位已失效|已下线|已下架|停止招聘/.test(row['招聘状态'] || '')
+        );
+        try {
+            chrome.runtime.sendMessage({
+                action: 'JOB_DETAIL_SYNCED',
+                payload: {
+                    platform: '猎聘',
+                    jobId: String(jobId),
+                    title: row['职位名称'] || '',
+                    companyName: row['公司全称'] || row['公司名称'] || '',
+                    serverSynced: serverResult.synced,
+                    isExpired,
+                    error: serverResult.error || null
+                }
+            }).catch(() => {});
+        } catch (e) {}
+
+        return { serverSynced: serverResult.synced, isExpired };
     }
 
     // --- 详情页抓取主入口 ---
@@ -534,30 +588,45 @@
         } else {
             // === 模式 2: 独立标签页模式 (参考 BOSS 直聘独立职位抓取) ===
             console.log("🤖 [Liepin Single Detail] 独立职位详情页面加载，2秒后自动提取数据...");
-            setTimeout(() => {
+            setTimeout(async () => {
                 try {
                     const parsed = parseLiepinDetailPage();
                     if (parsed.isBlocked) {
                         console.warn("⚠️ [Liepin Detail] 遇到安全拦截或短信验证，暂缓抓取");
                         showToast("⚠️ 猎聘提示安全验证，请先在页面完成验证");
+                        try {
+                            chrome.runtime.sendMessage({
+                                action: 'JOB_DETAIL_RISK_ALERT',
+                                payload: { platform: '猎聘', reason: '猎聘详情页触发安全验证/登录拦截', url: location.href }
+                            }).catch(() => {});
+                        } catch (e) {}
                         return;
                     }
 
                     if (parsed.row) {
-                        saveLiepinSingleDetail(parsed.row, parsed.hotCompanies, false);
+                        await saveLiepinSingleDetail(parsed.row, parsed.hotCompanies, false);
                     }
 
-                    // 兼容通过外部自动化脚本调用并传递 auto_close=1 的场景 (参考 Boss 直聘)
-                    if (location.href.includes('auto_close=1')) {
-                        const match = location.href.match(/[?&]close_delay=(\d+)/);
-                        const closeDelay = match ? parseInt(match[1], 10) : (Math.floor(Math.random() * (4500 - 2000 + 1)) + 2000);
-                        console.log(`[Liepin Single Detail] 检测到 auto_close=1，${closeDelay}ms 后自动关闭当前标签页...`);
+                    const scheduleLiepinClose = (delayMs) => {
+                        const finalDelay = (delayMs && delayMs > 0) ? delayMs : (Math.floor(Math.random() * (4200 - 2000 + 1)) + 2000);
                         setTimeout(() => {
                             window.close();
                             try {
-                                chrome.runtime.sendMessage({ action: 'close_current_tab' });
+                                chrome.runtime.sendMessage({ action: 'close_current_tab' }).catch(() => {});
                             } catch (e) { }
-                        }, closeDelay);
+                        }, finalDelay);
+                    };
+
+                    if (location.href.includes('auto_close=1')) {
+                        const match = location.href.match(/[?&]close_delay=(\d+)/);
+                        scheduleLiepinClose(match ? parseInt(match[1], 10) : 0);
+                    } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                        chrome.runtime.sendMessage({ action: 'check_tab_auto_close' }, (resp) => {
+                            if (chrome.runtime.lastError) return;
+                            if (resp && resp.autoClose) {
+                                scheduleLiepinClose(resp.closeDelay);
+                            }
+                        });
                     }
                 } catch (err) {
                     console.error("[Liepin Single Detail] 抓取职位详情报错:", err);

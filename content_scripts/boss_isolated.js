@@ -116,46 +116,58 @@
     }
 
     function loadCache(callback) {
-        chrome.storage.local.get(['boss_scraped_v2', 'boss_single_details', 'blacklisted_companies'], (res) => {
-            scrapedData = Array.isArray(res.boss_scraped_v2) ? res.boss_scraped_v2 : [];
-            const idSet = new Set();
-            scrapedData.forEach(d => {
-                const id = extractJobIdFromRow(d);
-                if (id) idSet.add(id);
-            });
-            if (Array.isArray(res.boss_single_details)) {
-                res.boss_single_details.forEach(d => {
+        try {
+            chrome.storage.local.get(['boss_scraped_v2', 'boss_single_details', 'blacklisted_companies'], (res) => {
+                const storageErr = chrome.runtime && chrome.runtime.lastError;
+                if (storageErr) {
+                    console.warn('[Boss Scraper] loadCache 读取本地存储失败:', storageErr.message);
+                }
+                const safeRes = (!storageErr && res && typeof res === 'object') ? res : {};
+                scrapedData = Array.isArray(safeRes.boss_scraped_v2) ? safeRes.boss_scraped_v2 : [];
+                const idSet = new Set();
+                scrapedData.forEach(d => {
                     const id = extractJobIdFromRow(d);
                     if (id) idSet.add(id);
                 });
-            }
-            scrapedIds = idSet;
-
-            const blkSet = new Set();
-            if (Array.isArray(res.blacklisted_companies)) {
-                res.blacklisted_companies.forEach(c => {
-                    const name = typeof c === 'string' ? c : (c && c.companyName ? c.companyName : '');
-                    const n = normalizeCompanyNameForMatch(name);
-                    if (n) blkSet.add(n);
-                });
-            }
-            blacklistedCompanies = blkSet;
-
-            // 尝试静默合并本地看板服务的黑名单（不阻塞主流程）
-            JobPilotApi.fetch('/api/blacklist')
-                .then(r => r.json())
-                .then(data => {
-                    const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
-                    list.forEach(item => {
-                        const name = typeof item === 'string' ? item : (item?.companyName || item?.name || '');
-                        const n = normalizeCompanyNameForMatch(name);
-                        if (n) blacklistedCompanies.add(n);
+                if (Array.isArray(safeRes.boss_single_details)) {
+                    safeRes.boss_single_details.forEach(d => {
+                        const id = extractJobIdFromRow(d);
+                        if (id) idSet.add(id);
                     });
-                })
-                .catch(() => {});
+                }
+                scrapedIds = idSet;
 
+                const blkSet = new Set();
+                if (Array.isArray(safeRes.blacklisted_companies)) {
+                    safeRes.blacklisted_companies.forEach(c => {
+                        const name = typeof c === 'string' ? c : (c && c.companyName ? c.companyName : '');
+                        const n = normalizeCompanyNameForMatch(name);
+                        if (n) blkSet.add(n);
+                    });
+                }
+                blacklistedCompanies = blkSet;
+
+                // 尝试静默合并本地看板服务的黑名单（不阻塞主流程）
+                if (typeof JobPilotApi !== 'undefined' && typeof JobPilotApi.fetch === 'function') {
+                    JobPilotApi.fetch('/api/blacklist')
+                        .then(r => r.json())
+                        .then(data => {
+                            const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
+                            list.forEach(item => {
+                                const name = typeof item === 'string' ? item : (item?.companyName || item?.name || '');
+                                const n = normalizeCompanyNameForMatch(name);
+                                if (n) blacklistedCompanies.add(n);
+                            });
+                        })
+                        .catch(() => {});
+                }
+
+                if (callback) callback();
+            });
+        } catch (err) {
+            console.warn('[Boss Scraper] loadCache 异常:', err);
             if (callback) callback();
-        });
+        }
     }
 
     function saveCache(callback, newRow = null) {
@@ -297,11 +309,13 @@
             } else if (request.action === 'boss_scrape_single') {
                 if (!location.href.includes('/job_detail/')) {
                     alert('当前页面不是 Boss 直聘职位详情页！');
-                    return;
+                    sendResponse({ success: false, error: 'not_detail_page' });
+                    return false;
                 }
-                loadCache(() => {
-                    scrapeSinglePage();
-                });
+                scrapeSinglePage()
+                    .then((res) => sendResponse({ success: !!(res && (res.serverSynced || res.storageSaved)), result: res }))
+                    .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+                return true;
             } else if (request.action === 'boss_scan_chat_blacklist') {
                 scanAndExtractChatBlacklist();
             }
@@ -486,9 +500,9 @@
     }
 
 
-    function scrapeSinglePage() {
+    async function scrapeSinglePage() {
         try {
-            const m = location.href.match(/\/job_detail\/([^.?#]+)\.html/);
+            const m = location.href.match(/\/job_detail\/([^/?#.]+)(?:\.html)?/);
             const jobId = m ? m[1] : `ID_${Date.now()}`;
 
             const row = {
@@ -536,7 +550,7 @@
             }
 
             const updateNode = document.querySelector('p.gray');
-            if (updateNode && updateNode.textContent.includes('页面更新时间')) {
+            if (updateNode && updateNode.textContent && updateNode.textContent.includes('页面更新时间')) {
                 row['页面更新时间'] = cleanStr(updateNode.textContent.replace('页面更新时间：', ''));
             }
 
@@ -557,109 +571,208 @@
                 row['企业类型'] = extractLi('company-type');
                 row['经营状态'] = extractLi('manage-state');
                 row['注册资金'] = extractLi('company-fund');
+            }
 
-                // 可以提取到 公司ID 的元素有： 
-                // 1. a[ka="job-cominfo"]
-                // 2. a[ka="job-detail-company-logo_custompage"]
-                // 3. a[ka="job-detail-company_custompage"]
-                // 4. a[ka="job-comintroduce"]
-                const comLink = bInfoBox.querySelector('a[ka="job-cominfo"]');
-                if (comLink) {
-                    const href = comLink.getAttribute('href') || '';
-                    const match = href.match(/\/gongsi\/([^.?#]+)\.html/);
-                    if (match && match[1]) {
-                        row['公司ID'] = match[1];
-                    }
+            // 可以提取到 公司ID 的元素：优先工商框内链接，兜底侧边栏公司链接
+            const comLink =
+                (bInfoBox && bInfoBox.querySelector('a[ka="job-cominfo"]')) ||
+                document.querySelector('a[ka="job-cominfo"]') ||
+                document.querySelector('a[ka="job-detail-company_custompage"]') ||
+                document.querySelector('a[ka="job-detail-company-logo_custompage"]') ||
+                document.querySelector('a[ka="job-comintroduce"]');
+            if (comLink) {
+                const href = comLink.getAttribute('href') || '';
+                const match = href.match(/\/gongsi\/([^/?#.]+)(?:\.html)?/);
+                if (match && match[1]) {
+                    row['公司ID'] = match[1];
                 }
             }
 
-            row['抓取时间'] = new Date().toLocaleString();
+            const nowStr = new Date().toLocaleString();
+            row['抓取时间'] = nowStr;
 
-            // 详情页单独存放逻辑：存入专门的 boss_single_details 库，并不再同步关键字段到 boss_scraped_v2
-            chrome.storage.local.get(['boss_single_details', 'boss_companies_scraped'], (res) => {
-                const list = res.boss_single_details || [];
-                const idx = list.findIndex(item => item['职位ID'] === jobId);
-                if (idx >= 0) {
-                    list[idx] = row;
-                } else {
-                    list.push(row);
-                }
-
-                const compList = res.boss_companies_scraped || [];
-                let currentCompData = null;
-                if (row['公司ID'] || row['公司全称']) {
-                    const cId = row['公司ID'];
-                    const cName = row['公司全称'];
-
-                    const cIdx = compList.findIndex(c => (cId && c['公司ID'] === cId) || (!cId && c['公司全称'] === cName));
-
-                    const compData = {
-                        '公司ID': cId || '',
-                        '公司全称': cName || '',
-                        '公司名称': row['公司名称'] || '',
-                        '法定代表人': row['法定代表人'] || '',
-                        '成立日期': row['成立日期'] || '',
-                        '企业类型': row['企业类型'] || '',
-                        '经营状态': row['经营状态'] || '',
-                        '注册资金': row['注册资金'] || '',
-                        '公司行业': row['公司行业'] || '',
-                        '公司规模': row['公司规模'] || '',
-                        '公司福利': row['公司福利'] || '',
-                        '详细完整地址': row['详细完整地址'] || '',
-                        '平台': 'boss',
-                        'platform': 'boss',
-                        'sourcePlatform': 'Boss直聘',
-                        '数据来源': 'boss_single_details_company_card',
-                        'dataSource': 'boss_single_details_company_card',
-                        '抓取时间': row['抓取时间'] || new Date().toLocaleString(),
-                        '更新时间': new Date().toLocaleString()
-                    };
-                    currentCompData = compData;
-
-                    if (cIdx >= 0) {
-                        compList[cIdx] = { ...compList[cIdx], ...compData };
-                    } else {
-                        compData['创建时间'] = compData['更新时间'];
-                        compList.push(compData);
-                    }
-                }
-
-                chrome.storage.local.set({
-                    'boss_single_details': list,
-                    'boss_companies_scraped': compList
-                }, () => {
-                    showToast('✅ 职位详情已自动抓取，关键数据已同步至主库！');
-                });
-
-                // 单独推送职位详情数据 到本地服务（同时挂载独立的纯净企业卡片数据 companyCard，供服务端写入 Company.rawData3）
-                const rowToSync = {
-                    ...row,
-                    companyCard: currentCompData
+            // 先从 DOM 数据直接组装纯净企业卡片（不依赖 chrome.storage.local 回调）
+            let currentCompData = null;
+            if (row['公司ID'] || row['公司全称']) {
+                currentCompData = {
+                    '公司ID': row['公司ID'] || '',
+                    '公司全称': row['公司全称'] || '',
+                    '公司名称': row['公司名称'] || '',
+                    '法定代表人': row['法定代表人'] || '',
+                    '成立日期': row['成立日期'] || '',
+                    '企业类型': row['企业类型'] || '',
+                    '经营状态': row['经营状态'] || '',
+                    '注册资金': row['注册资金'] || '',
+                    '公司行业': row['公司行业'] || '',
+                    '公司规模': row['公司规模'] || '',
+                    '公司福利': row['公司福利'] || '',
+                    '详细完整地址': row['详细完整地址'] || '',
+                    '平台': 'boss',
+                    'platform': 'boss',
+                    'sourcePlatform': 'Boss直聘',
+                    '数据来源': 'boss_single_details_company_card',
+                    'dataSource': 'boss_single_details_company_card',
+                    '抓取时间': nowStr,
+                    '更新时间': nowStr
                 };
+            }
 
-                JobPilotApi.fetch('/api/job-details', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify([rowToSync])
-                }).catch(err => {
-                    console.log('[Boss Scraper] Local server single detail sync failed:', err);
-                });
+            const rowToSync = {
+                ...row,
+                companyCard: currentCompData
+            };
 
-                // 推送职位详情数据 到远程服务 (已注释)
-                // https://job-dashboard-bgr.pages.dev
-                // fetch('https://job-dashboard-bgr.pages.dev/api/job-details', {
-                //     method: 'POST',
-                //     headers: { 'Content-Type': 'application/json' },
-                //     body: JSON.stringify([row])
-                // }).catch(err => {
-                //     // 如果远程服务器未开启，这里会忽略错误，不影响原有逻辑
-                //     console.log('[Boss Scraper] Remote server sync failed (expected if not running):', err);
-                // });
+            console.log(`[Boss Detail Scraper] 已提取详情 DOM: ${jobId} | ${row['职位名称'] || '(无标题)'} | ${row['公司全称'] || row['公司名称'] || '(无公司)'}`);
+
+            // 1. 独立推送到本地看板服务（不再受 chrome.storage.local 读写阻塞或异常影响）
+            const serverSyncPromise = (async () => {
+                if (typeof JobPilotApi === 'undefined' || typeof JobPilotApi.fetch !== 'function') {
+                    console.error('[Boss Detail Scraper] JobPilotApi 未注入，请检查扩展是否已重新加载');
+                    return { synced: false, error: 'JobPilotApi 不可用' };
+                }
+                try {
+                    const resp = await JobPilotApi.fetch('/api/job-details', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify([rowToSync])
+                    });
+                    let data = null;
+                    try {
+                        data = await resp.json();
+                    } catch (e) {}
+                    if (!resp.ok || (data && data.success === false)) {
+                        const errMsg = (data && (data.error || data.message)) || `HTTP ${resp.status}`;
+                        console.warn(`[Boss Detail Scraper] 本地看板同步失败 (${jobId}):`, errMsg);
+                        return { synced: false, error: errMsg };
+                    }
+                    console.log(`[Boss Detail Scraper] 本地看板同步成功 (${jobId}):`, data && data.message ? data.message : 'OK');
+                    return { synced: true, data };
+                } catch (err) {
+                    const errMsg = err && err.message ? err.message : String(err);
+                    console.warn(`[Boss Detail Scraper] 本地看板连接失败 (${jobId}):`, errMsg);
+                    return { synced: false, error: errMsg };
+                }
+            })();
+
+            // 2. 独立持久化至扩展本地存储（增加 lastError、类型校验、try/catch 与超时兜底）
+            const storageSavePromise = new Promise((resolve) => {
+                let settled = false;
+                const done = (result) => {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timeoutId);
+                        resolve(result);
+                    }
+                };
+                const timeoutId = setTimeout(() => {
+                    console.warn(`[Boss Detail Scraper] chrome.storage.local 写入超时 (${jobId})`);
+                    done({ saved: false, error: 'storage_timeout' });
+                }, 6000);
+
+                try {
+                    chrome.storage.local.get(['boss_single_details', 'boss_companies_scraped'], (res) => {
+                        const getErr = chrome.runtime && chrome.runtime.lastError;
+                        if (getErr) {
+                            console.warn(`[Boss Detail Scraper] chrome.storage.local.get 失败 (${jobId}):`, getErr.message);
+                            done({ saved: false, error: getErr.message });
+                            return;
+                        }
+                        try {
+                            const safeRes = (res && typeof res === 'object') ? res : {};
+                            const list = Array.isArray(safeRes.boss_single_details) ? safeRes.boss_single_details : [];
+                            const idx = list.findIndex(item => item && item['职位ID'] === jobId);
+                            if (idx >= 0) {
+                                list[idx] = row;
+                            } else {
+                                list.push(row);
+                            }
+
+                            const compList = Array.isArray(safeRes.boss_companies_scraped) ? safeRes.boss_companies_scraped : [];
+                            if (currentCompData) {
+                                const cId = currentCompData['公司ID'];
+                                const cName = currentCompData['公司全称'];
+                                const cIdx = compList.findIndex(c => c && ((cId && c['公司ID'] === cId) || (!cId && c['公司全称'] === cName)));
+                                if (cIdx >= 0) {
+                                    compList[cIdx] = { ...compList[cIdx], ...currentCompData };
+                                } else {
+                                    compList.push({ ...currentCompData, '创建时间': nowStr });
+                                }
+                            }
+
+                            chrome.storage.local.set({
+                                'boss_single_details': list,
+                                'boss_companies_scraped': compList
+                            }, () => {
+                                const setErr = chrome.runtime && chrome.runtime.lastError;
+                                if (setErr) {
+                                    console.warn(`[Boss Detail Scraper] chrome.storage.local.set 失败 (${jobId}):`, setErr.message);
+                                    done({ saved: false, error: setErr.message });
+                                } else {
+                                    done({ saved: true });
+                                }
+                            });
+                        } catch (innerErr) {
+                            console.error(`[Boss Detail Scraper] 处理本地缓存数据异常 (${jobId}):`, innerErr);
+                            done({ saved: false, error: innerErr && innerErr.message ? innerErr.message : String(innerErr) });
+                        }
+                    });
+                } catch (outerErr) {
+                    console.error(`[Boss Detail Scraper] 调用 chrome.storage.local 异常 (${jobId}):`, outerErr);
+                    done({ saved: false, error: outerErr && outerErr.message ? outerErr.message : String(outerErr) });
+                }
             });
 
+            const [serverResult, storageResult] = await Promise.all([serverSyncPromise, storageSavePromise]);
+
+            const isExpired = Boolean(
+                (serverResult.data && serverResult.data.stats && serverResult.data.stats.expiredCount > 0) ||
+                (!row['公司全称'] && !row['职位名称'] && !row['公司名称']) ||
+                /职位已关闭|职位已失效|职位已下线|停止招聘/.test(row['招聘状态'] || '')
+            );
+
+            try {
+                if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                    chrome.runtime.sendMessage({
+                        action: 'JOB_DETAIL_SYNCED',
+                        payload: {
+                            platform: 'Boss直聘',
+                            jobId,
+                            title: row['职位名称'] || '',
+                            companyName: row['公司全称'] || row['公司名称'] || '',
+                            serverSynced: serverResult.synced,
+                            isExpired,
+                            error: serverResult.error || null
+                        }
+                    }).catch(() => {});
+                }
+            } catch (e) {}
+
+            if (serverResult.synced && storageResult.saved) {
+                showToast('✅ 职位详情已自动抓取并同步至本地看板！');
+            } else if (serverResult.synced) {
+                showToast('✅ 职位详情已同步至本地看板（扩展缓存写入受阻）', 4000, '#0284c7');
+            } else if (storageResult.saved) {
+                showToast(`⚠️ 详情已存至扩展缓存，同步本地看板失败: ${serverResult.error || '服务未连接'}`, 4500, '#f59e0b');
+            } else {
+                showToast(`❌ 职位详情同步失败: ${serverResult.error || storageResult.error || '未知错误'}`, 5000, '#ef4444');
+            }
+
+            return {
+                ok: serverResult.synced || storageResult.saved,
+                jobId,
+                serverSynced: serverResult.synced,
+                storageSaved: storageResult.saved,
+                error: serverResult.error || storageResult.error || null
+            };
         } catch (err) {
-            console.error('[Boss Scraper] 抓取详情页时报错:', err);
-            showToast('❌ 抓取报错: ' + err.message);
+            console.error('[Boss Detail Scraper] 抓取详情页时报错:', err);
+            showToast('❌ 抓取报错: ' + (err && err.message ? err.message : String(err)), 5000, '#ef4444');
+            return {
+                ok: false,
+                serverSynced: false,
+                storageSaved: false,
+                error: err && err.message ? err.message : String(err)
+            };
         }
     }
 
@@ -1542,56 +1655,148 @@
         scrollPollTimer = setTimeout(stepScroll, getRandomInt(600, 1100));
     }
 
-    // === 详情页自动抓取逻辑（支持无 URL 参数的隐蔽自动关闭） ===
-    if (location.href.includes('/job_detail/')) {
-        const initDelay = getRandomInt(2100, 3400);
-        setTimeout(() => {
+    // === 详情页自动抓取逻辑（DOM 就绪轮询 + 等待同步完成后再隐蔽自动关闭） ===
+    let isAutoScrapingDetail = false;
+    let lastAutoScrapedDetailUrl = '';
+
+    function isJobDetailPage() {
+        return location.href.includes('/job_detail/');
+    }
+
+    function isDetailDomReady() {
+        const titleText = cleanStr(document.querySelector('.info-primary .name h1')?.textContent);
+        const descText = cleanStr(document.querySelector('.job-detail-section .job-sec-text')?.textContent);
+        const statusText = cleanStr(document.querySelector('.job-status')?.textContent);
+        const hasErrorBox = !!document.querySelector('.error-content, .page-not-found');
+        const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+        const hasClosedHint = /该职位已关闭|该职位已下线|职位不存在|停止招聘/.test(statusText || bodyText.slice(0, 600));
+        return Boolean(titleText || descText || hasErrorBox || hasClosedHint);
+    }
+
+    function scheduleAutoCloseIfNeeded() {
+        const scheduleTabClose = (delayMs) => {
+            const finalDelay = (delayMs && delayMs > 0) ? delayMs : getRandomInt(2000, 4200);
+            console.log(`[Boss Detail Scraper] 将在 ${finalDelay}ms 后自动关闭后台详情标签页`);
+            setTimeout(() => {
+                window.close();
+                try {
+                    chrome.runtime.sendMessage({ action: 'close_current_tab' }).catch(() => {});
+                } catch (e) { }
+            }, finalDelay);
+        };
+
+        // 1. 检查由 boss_interceptor.js 在 document_start 剥离并存入 sessionStorage 的自动关闭配置
+        let storedAutoCloseDelay = null;
+        try {
+            storedAutoCloseDelay = sessionStorage.getItem('__zp_ac_delay__');
+            if (storedAutoCloseDelay) {
+                sessionStorage.removeItem('__zp_ac_delay__');
+            }
+        } catch (e) {}
+
+        if (storedAutoCloseDelay) {
+            scheduleTabClose(parseInt(storedAutoCloseDelay, 10));
+        } else if (location.href.includes('auto_close=1')) {
+            const match = location.href.match(/[?&]close_delay=(\d+)/);
+            const closeDelay = match ? parseInt(match[1], 10) : getRandomInt(2000, 4200);
+            scheduleTabClose(closeDelay);
+        } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+            // 2. 向 background 查询当前标签页是否由 BOSS_OPEN_TAB 后台打开
+            try {
+                chrome.runtime.sendMessage({ action: 'check_boss_auto_close' }, (resp) => {
+                    if (chrome.runtime.lastError) return;
+                    if (resp && resp.autoClose) {
+                        scheduleTabClose(resp.closeDelay);
+                    }
+                });
+            } catch (e) {}
+        }
+    }
+
+    function triggerDetailAutoScrape() {
+        if (!isJobDetailPage()) return;
+        const currentUrl = location.href.split('#')[0];
+        if (isAutoScrapingDetail || currentUrl === lastAutoScrapedDetailUrl) return;
+
+        isAutoScrapingDetail = true;
+        console.log('[Boss Detail Scraper] 检测到进入职位详情页，等待 DOM 就绪:', currentUrl);
+
+        let retries = 0;
+        const maxRetries = 20; // 最长轮询 ~8 秒
+
+        const pollTimer = setInterval(() => {
+            retries++;
+
             const riskReason = detectRiskControlDOM();
             if (riskReason) {
+                clearInterval(pollTimer);
+                isAutoScrapingDetail = false;
+                console.warn('[Boss Detail Scraper] 命中风控，跳过自动提取:', riskReason);
                 showToast(`🚨 ${riskReason}，已跳过自动提取`, 6000, '#ef4444');
+                try {
+                    chrome.runtime.sendMessage({
+                        action: 'JOB_DETAIL_RISK_ALERT',
+                        payload: { platform: 'Boss直聘', reason: riskReason, url: location.href }
+                    }).catch(() => {});
+                } catch (e) {}
                 return;
             }
 
-            scrapeSinglePage();
+            if (isDetailDomReady() || retries >= maxRetries) {
+                clearInterval(pollTimer);
+                lastAutoScrapedDetailUrl = currentUrl;
+                const readyStateDesc = isDetailDomReady() ? `DOM 已就绪 (第 ${retries} 次检查)` : '等待 DOM 超时，尝试兜底提取';
+                const settleDelay = getRandomInt(800, 1600);
+                console.log(`[Boss Detail Scraper] ${readyStateDesc}，${settleDelay}ms 后开始抓取`);
 
-            const scheduleTabClose = (delayMs) => {
-                const finalDelay = (delayMs && delayMs > 0) ? delayMs : getRandomInt(2500, 4800);
-                setTimeout(() => {
-                    window.close();
+                setTimeout(async () => {
                     try {
-                        chrome.runtime.sendMessage({ action: 'close_current_tab' }).catch(() => {});
-                    } catch (e) { }
-                }, finalDelay);
-            };
-
-            // 1. 检查由 boss_interceptor.js 在 document_start 剥离并存入 sessionStorage 的自动关闭配置
-            let storedAutoCloseDelay = null;
-            try {
-                storedAutoCloseDelay = sessionStorage.getItem('__zp_ac_delay__');
-                if (storedAutoCloseDelay) {
-                    sessionStorage.removeItem('__zp_ac_delay__');
-                }
-            } catch (e) {}
-
-            if (storedAutoCloseDelay) {
-                scheduleTabClose(parseInt(storedAutoCloseDelay, 10));
-            } else if (location.href.includes('auto_close=1')) {
-                const match = location.href.match(/[?&]close_delay=(\d+)/);
-                const closeDelay = match ? parseInt(match[1], 10) : getRandomInt(2500, 4800);
-                scheduleTabClose(closeDelay);
-            } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-                // 2. 向 background 查询当前标签页是否由 BOSS_OPEN_TAB 后台打开
-                try {
-                    chrome.runtime.sendMessage({ action: 'check_boss_auto_close' }, (resp) => {
-                        if (chrome.runtime.lastError) return;
-                        if (resp && resp.autoClose) {
-                            scheduleTabClose(resp.closeDelay);
+                        const finalRisk = detectRiskControlDOM();
+                        if (finalRisk) {
+                            console.warn('[Boss Detail Scraper] 抓取前命中风控，中止:', finalRisk);
+                            showToast(`🚨 ${finalRisk}，已跳过自动提取`, 6000, '#ef4444');
+                            try {
+                                chrome.runtime.sendMessage({
+                                    action: 'JOB_DETAIL_RISK_ALERT',
+                                    payload: { platform: 'Boss直聘', reason: finalRisk, url: location.href }
+                                }).catch(() => {});
+                            } catch (e) {}
+                            return;
                         }
-                    });
-                } catch (e) {}
+
+                        // 等待详情抓取与 /api/job-details 推送完成后，再执行自动关页，避免竞态丢数
+                        await scrapeSinglePage();
+                        scheduleAutoCloseIfNeeded();
+                    } catch (err) {
+                        console.error('[Boss Detail Scraper] 自动抓取执行异常:', err);
+                    } finally {
+                        isAutoScrapingDetail = false;
+                    }
+                }, settleDelay);
             }
-        }, initDelay);
+        }, 400);
     }
+
+    if (isJobDetailPage()) {
+        triggerDetailAutoScrape();
+    }
+
+    // 监听可能的单页跳转 / URL 变更，确保从列表或校验页跳转至详情页后也能自动触发
+    let lastDetailHrefCheck = location.href;
+    setInterval(() => {
+        if (location.href !== lastDetailHrefCheck) {
+            lastDetailHrefCheck = location.href;
+            if (isJobDetailPage()) {
+                triggerDetailAutoScrape();
+            }
+        }
+    }, 1000);
+
+    window.addEventListener('popstate', () => {
+        if (isJobDetailPage()) {
+            triggerDetailAutoScrape();
+        }
+    });
 
     // === 沟通聊天页面：一键反向提取企业黑名单 ===
     const REJECTION_KEYWORDS = [

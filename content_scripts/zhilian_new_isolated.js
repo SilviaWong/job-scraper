@@ -485,7 +485,7 @@
         return dom;
     }
 
-    function scrapeSinglePage() {
+    async function scrapeSinglePage() {
         try {
             const m = location.href.match(/\/jobdetail\/([^.?#]+)\.htm/) || location.href.match(/(CC[0-9A-Za-z]+)\.htm/);
             const jobId = m ? (m[1] || m[0].replace('.htm', '')) : `ID_${Date.now()}`;
@@ -564,115 +564,163 @@
                 console.warn('[Zhilian Scraper] 未能从详情页提取到有效职位名称与公司信息');
             }
 
-            chrome.storage.local.get([
-                'zhilian_single_details',
-                'zhilian_enrichment_cache',
-                'zhilian_company_cache'
-            ], (res) => {
-                res = res || {};
-                // 1. 保存职位详情至 zhilian_single_details
-                const list = res.zhilian_single_details || [];
-                const idx = list.findIndex(item => item['职位ID'] === jobId);
-                if (idx >= 0) {
-                    list[idx] = row;
-                } else {
-                    list.push(row);
+            const compNumber = row['公司ID'] || (initialState?.jobDetail?.detailedCompany?.companyNumber) || '';
+            const baseCompData = compNumber ? {
+                ...(initialState?.companyExtDetail || {}),
+                companyNumber: compNumber,
+                '公司ID': compNumber,
+                companyName: row['公司全称'] || row['公司名称'],
+                '公司名称': row['公司名称'] || '',
+                '公司全称': row['公司全称'] || row['公司名称'] || '',
+                legalPerson: row['法定代表人'] || '',
+                '法定代表人': row['法定代表人'] || '',
+                epType: row['企业类型'] || '',
+                '企业类型': row['企业类型'] || '',
+                createDate: row['成立日期'] || '',
+                '成立日期': row['成立日期'] || '',
+                epStatus: row['经营状态'] || '',
+                '经营状态': row['经营状态'] || '',
+                registeredCapital: row['注册资金'] || '',
+                '注册资金': row['注册资金'] || '',
+                epCertNo: row['统一社会信用代码'] || '',
+                '统一社会信用代码': row['统一社会信用代码'] || '',
+                platform: 'zhilian',
+                '平台': 'zhilian',
+                sourcePlatform: '智联',
+                dataSource: 'zhilian_single_details_company_card',
+                '数据来源': 'zhilian_single_details_company_card',
+                '抓取时间': row['抓取时间'] || new Date().toLocaleString(),
+                url: row['职位链接'] || ''
+            } : null;
+
+            const rowToSync = {
+                ...row,
+                companyCard: baseCompData
+            };
+
+            // 1. 独立推送职位详情到本地服务（不受 chrome.storage.local 读写异常影响）
+            const serverSyncPromise = (async () => {
+                if (typeof JobPilotApi === 'undefined' || typeof JobPilotApi.fetch !== 'function') {
+                    return { synced: false, error: 'JobPilotApi 不可用' };
                 }
-
-                let cache = res.zhilian_enrichment_cache || {};
-                let companyCache = res.zhilian_company_cache || {};
-                let cacheUpdated = false;
-                let companyCacheUpdated = false;
-
-                // 2. 保存推荐职位到影子库
-                if (initialState && initialState.jobDeliverList && Array.isArray(initialState.jobDeliverList)) {
-                    initialState.jobDeliverList.forEach(jobItem => {
-                        const recJobId = jobItem.number || jobItem.positionNumber;
-                        if (recJobId) {
-                            cache[recJobId] = jobItem;
-                            cacheUpdated = true;
-                        }
-                    });
-                    console.log(`[Zhilian Scraper] 已提取 ${initialState.jobDeliverList.length} 个推荐职位至影子库`);
-                }
-
-                // 3. 保存公司详情到影子库
-                let currentCompData = null;
-                const compNumber = row['公司ID'] || (initialState?.jobDetail?.detailedCompany?.companyNumber) || '';
-                if (compNumber) {
-                    const existingComp = companyCache[compNumber] || {};
-                    const compDetailObj = {
-                        ...existingComp,
-                        ...(initialState?.companyExtDetail || {}),
-                        companyNumber: compNumber,
-                        '公司ID': compNumber,
-                        companyName: row['公司全称'] || row['公司名称'],
-                        '公司名称': row['公司名称'] || '',
-                        '公司全称': row['公司全称'] || row['公司名称'] || '',
-                        legalPerson: row['法定代表人'] || existingComp.legalPerson || '',
-                        '法定代表人': row['法定代表人'] || existingComp.legalPerson || '',
-                        epType: row['企业类型'] || existingComp.epType || '',
-                        '企业类型': row['企业类型'] || existingComp.epType || '',
-                        createDate: row['成立日期'] || existingComp.createDate || '',
-                        '成立日期': row['成立日期'] || existingComp.createDate || '',
-                        epStatus: row['经营状态'] || existingComp.epStatus || '',
-                        '经营状态': row['经营状态'] || existingComp.epStatus || '',
-                        registeredCapital: row['注册资金'] || existingComp.registeredCapital || '',
-                        '注册资金': row['注册资金'] || existingComp.registeredCapital || '',
-                        epCertNo: row['统一社会信用代码'] || existingComp.epCertNo || '',
-                        '统一社会信用代码': row['统一社会信用代码'] || existingComp.epCertNo || '',
-                        platform: 'zhilian',
-                        '平台': 'zhilian',
-                        sourcePlatform: '智联',
-                        dataSource: 'zhilian_single_details_company_card',
-                        '数据来源': 'zhilian_single_details_company_card',
-                        '抓取时间': row['抓取时间'] || new Date().toLocaleString(),
-                        url: row['职位链接'] || existingComp.url || ''
-                    };
-                    companyCache[compNumber] = compDetailObj;
-                    currentCompData = compDetailObj;
-                    companyCacheUpdated = true;
-                }
-
-                let toSet = {
-                    'zhilian_single_details': list
-                };
-                if (cacheUpdated) toSet.zhilian_enrichment_cache = cache;
-                if (companyCacheUpdated) toSet.zhilian_company_cache = companyCache;
-
-                chrome.storage.local.set(toSet, () => {
-                    showToast(`✅ 智联职位【${row['职位名称'] || jobId}】已成功解析并保存！`);
-                    console.log(`[Zhilian Scraper] 职位详情已保存到 zhilian_single_details:`, row);
-
-                    // 同步职位详情到本地服务器（同时挂载独立的纯净企业卡片数据 companyCard，供服务端写入 Company.rawData3）
-                    const rowToSync = {
-                        ...row,
-                        companyCard: currentCompData
-                    };
-                    JobPilotApi.fetch('/api/job-details', {
+                try {
+                    const resp = await JobPilotApi.fetch('/api/job-details', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify([rowToSync])
-                    }).catch(err => {
-                        console.log('[Zhilian Scraper] Local server job detail sync failed:', err);
                     });
-
-                    // 同步影子数据库到本地项目
-                    if (cacheUpdated) {
-                        JobPilotApi.fetch('/api/zhilian-cache', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(cache)
-                        }).catch(err => {
-                            console.log('[Zhilian Scraper] Local server cache sync failed:', err);
-                        });
+                    let data = null;
+                    try { data = await resp.json(); } catch (e) {}
+                    if (!resp.ok || (data && data.success === false)) {
+                        return { synced: false, error: (data && (data.error || data.message)) || `HTTP ${resp.status}` };
                     }
-                });
+                    return { synced: true, data };
+                } catch (err) {
+                    console.log('[Zhilian Scraper] Local server job detail sync failed:', err);
+                    return { synced: false, error: err && err.message ? err.message : String(err) };
+                }
+            })();
+
+            // 2. 独立写入扩展本地存储（带 lastError 保护与超时兜底）
+            const storageSavePromise = new Promise((resolve) => {
+                let settled = false;
+                const done = (r) => { if (!settled) { settled = true; clearTimeout(tid); resolve(r); } };
+                const tid = setTimeout(() => done({ saved: false, error: 'timeout' }), 6000);
+                try {
+                    chrome.storage.local.get([
+                        'zhilian_single_details',
+                        'zhilian_enrichment_cache',
+                        'zhilian_company_cache'
+                    ], (res) => {
+                        if (chrome.runtime && chrome.runtime.lastError) {
+                            done({ saved: false, error: chrome.runtime.lastError.message });
+                            return;
+                        }
+                        try {
+                            res = (res && typeof res === 'object') ? res : {};
+                            const list = Array.isArray(res.zhilian_single_details) ? res.zhilian_single_details : [];
+                            const idx = list.findIndex(item => item && item['职位ID'] === jobId);
+                            if (idx >= 0) {
+                                list[idx] = row;
+                            } else {
+                                list.push(row);
+                            }
+
+                            let cache = (res.zhilian_enrichment_cache && typeof res.zhilian_enrichment_cache === 'object') ? res.zhilian_enrichment_cache : {};
+                            let companyCache = (res.zhilian_company_cache && typeof res.zhilian_company_cache === 'object') ? res.zhilian_company_cache : {};
+                            let cacheUpdated = false;
+                            let companyCacheUpdated = false;
+
+                            if (initialState && initialState.jobDeliverList && Array.isArray(initialState.jobDeliverList)) {
+                                initialState.jobDeliverList.forEach(jobItem => {
+                                    const recJobId = jobItem.number || jobItem.positionNumber;
+                                    if (recJobId) {
+                                        cache[recJobId] = jobItem;
+                                        cacheUpdated = true;
+                                    }
+                                });
+                            }
+
+                            if (compNumber && baseCompData) {
+                                const existingComp = companyCache[compNumber] || {};
+                                companyCache[compNumber] = { ...existingComp, ...baseCompData };
+                                companyCacheUpdated = true;
+                            }
+
+                            let toSet = { 'zhilian_single_details': list };
+                            if (cacheUpdated) toSet.zhilian_enrichment_cache = cache;
+                            if (companyCacheUpdated) toSet.zhilian_company_cache = companyCache;
+
+                            chrome.storage.local.set(toSet, () => {
+                                if (cacheUpdated && typeof JobPilotApi !== 'undefined' && typeof JobPilotApi.fetch === 'function') {
+                                    JobPilotApi.fetch('/api/zhilian-cache', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify(cache)
+                                    }).catch(() => {});
+                                }
+                                done({ saved: !(chrome.runtime && chrome.runtime.lastError) });
+                            });
+                        } catch (innerErr) {
+                            done({ saved: false, error: innerErr.message });
+                        }
+                    });
+                } catch (outerErr) {
+                    done({ saved: false, error: outerErr.message });
+                }
             });
+
+            const [serverResult] = await Promise.all([serverSyncPromise, storageSavePromise]);
+            showToast(serverResult.synced
+                ? `✅ 智联职位【${row['职位名称'] || jobId}】已成功解析并同步！`
+                : `⚠️ 智联职位【${row['职位名称'] || jobId}】已解析，但本地看板同步失败`);
+
+            const isExpired = Boolean(
+                (serverResult.data && serverResult.data.stats && serverResult.data.stats.expiredCount > 0) ||
+                (!row['公司全称'] && !row['职位名称'] && !row['公司名称']) ||
+                /停止招聘|职位已失效|职位已关闭|已下线/.test(String(row['招聘状态'] || ''))
+            );
+            try {
+                chrome.runtime.sendMessage({
+                    action: 'JOB_DETAIL_SYNCED',
+                    payload: {
+                        platform: '智联',
+                        jobId: String(jobId),
+                        title: row['职位名称'] || '',
+                        companyName: row['公司全称'] || row['公司名称'] || '',
+                        serverSynced: serverResult.synced,
+                        isExpired,
+                        error: serverResult.error || null
+                    }
+                }).catch(() => {});
+            } catch (e) {}
+
+            return { serverSynced: serverResult.synced, isExpired };
 
         } catch (err) {
             console.error('[Zhilian Scraper] 抓取详情页时报错:', err);
             showToast('❌ 抓取报错: ' + err.message);
+            return { serverSynced: false, isExpired: false };
         }
     }
 
@@ -982,19 +1030,30 @@
         (location.host === 'jobs.zhaopin.com' && /\.htm$/i.test(location.pathname));
 
     if (isJobDetailPage) {
-        setTimeout(() => {
+        setTimeout(async () => {
             injectFloatingButton();
-            scrapeSinglePage();
+            await scrapeSinglePage();
 
-            if (location.href.includes('auto_close=1')) {
-                const match = location.href.match(/[?&]close_delay=(\d+)/);
-                const closeDelay = match ? parseInt(match[1], 10) : (Math.floor(Math.random() * (4500 - 2000 + 1)) + 2000);
+            const scheduleZhilianClose = (delayMs) => {
+                const finalDelay = (delayMs && delayMs > 0) ? delayMs : (Math.floor(Math.random() * (4200 - 2000 + 1)) + 2000);
                 setTimeout(() => {
                     window.close();
                     try {
-                        chrome.runtime.sendMessage({ action: 'close_current_tab' });
+                        chrome.runtime.sendMessage({ action: 'close_current_tab' }).catch(() => {});
                     } catch (e) { }
-                }, closeDelay);
+                }, finalDelay);
+            };
+
+            if (location.href.includes('auto_close=1')) {
+                const match = location.href.match(/[?&]close_delay=(\d+)/);
+                scheduleZhilianClose(match ? parseInt(match[1], 10) : 0);
+            } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                chrome.runtime.sendMessage({ action: 'check_tab_auto_close' }, (resp) => {
+                    if (chrome.runtime.lastError) return;
+                    if (resp && resp.autoClose) {
+                        scheduleZhilianClose(resp.closeDelay);
+                    }
+                });
             }
         }, 1500);
     }

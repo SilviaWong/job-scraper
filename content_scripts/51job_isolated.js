@@ -151,35 +151,20 @@
                 
                 if (data.error === "BLOCKED_BY_CAPTCHA") {
                     console.log("⚠️ [51job Detail] 遇到验证码或安全拦截，保留当前页面以便手动验证。");
+                    try {
+                        chrome.runtime.sendMessage({
+                            action: 'JOB_DETAIL_RISK_ALERT',
+                            payload: { platform: '51job', reason: '51job 详情页触发验证码/安全拦截', url: location.href }
+                        }).catch(() => {});
+                    } catch (e) {}
                     return;
                 }
 
-                // 尝试执行独立保存
+                // 尝试执行独立保存，等待同步完成后再触发自动关闭
                 const isAutoTab = (window.self !== window.top);
-                scrapeSinglePage(isAutoTab);
-
-                // 自动关闭标签页逻辑
-                let storedDelay = null;
-                try {
-                    storedDelay = sessionStorage.getItem('__51job_ac_delay__');
-                    if (storedDelay) sessionStorage.removeItem('__51job_ac_delay__');
-                } catch (e) {}
-
-                if (storedDelay) {
-                    closeDetailTabSafely(parseInt(storedDelay, 10));
-                } else if (window.location.href.includes('auto_close=1')) {
-                    const match = window.location.href.match(/[?&]close_delay=(\d+)/);
-                    const closeDelay = match ? parseInt(match[1], 10) : (Math.floor(Math.random() * (4500 - 2000 + 1)) + 2000);
-                    closeDetailTabSafely(closeDelay);
-                } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-                    try {
-                        chrome.runtime.sendMessage({ action: 'check_51job_auto_close' }, (resp) => {
-                            if (resp && resp.autoClose) {
-                                closeDetailTabSafely(resp.closeDelay);
-                            }
-                        });
-                    } catch (e) {}
-                }
+                Promise.resolve(scrapeSinglePage(isAutoTab)).finally(() => {
+                    schedule51JobAutoCloseIfNeeded();
+                });
             } else if (data.type === '51JOB_COMPANY_DATA') {
                 interceptedCompanyData = data.data;
                 chrome.runtime.sendMessage({ action: '51JOB_DATA_EXTRACTED', data: data }).catch(() => {});
@@ -215,8 +200,38 @@
             }
         });
 
+        let hasScheduled51JobClose = false;
+        function schedule51JobAutoCloseIfNeeded() {
+            if (hasScheduled51JobClose) return;
+            let storedDelay = null;
+            try {
+                storedDelay = sessionStorage.getItem('__51job_ac_delay__');
+                if (storedDelay) sessionStorage.removeItem('__51job_ac_delay__');
+            } catch (e) {}
+
+            if (storedDelay) {
+                hasScheduled51JobClose = true;
+                closeDetailTabSafely(parseInt(storedDelay, 10));
+            } else if (window.location.href.includes('auto_close=1')) {
+                hasScheduled51JobClose = true;
+                const match = window.location.href.match(/[?&]close_delay=(\d+)/);
+                const closeDelay = match ? parseInt(match[1], 10) : (Math.floor(Math.random() * (4500 - 2000 + 1)) + 2000);
+                closeDetailTabSafely(closeDelay);
+            } else if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                try {
+                    chrome.runtime.sendMessage({ action: 'check_51job_auto_close' }, (resp) => {
+                        if (chrome.runtime.lastError) return;
+                        if (resp && resp.autoClose) {
+                            hasScheduled51JobClose = true;
+                            closeDetailTabSafely(resp.closeDelay);
+                        }
+                    });
+                } catch (e) {}
+            }
+        }
+
         // === 独立职位详情提取函数 (API拦截优先 + DOM兜底 双保险) ===
-        function scrapeSinglePage(isSilent = false) {
+        async function scrapeSinglePage(isSilent = false) {
             try {
                 const urlMatch = window.location.href.match(/\/(\d+)\.html/);
                 const jobId = (interceptedDetailData && interceptedDetailData.detailJobInfo && interceptedDetailData.detailJobInfo.jobId)
@@ -302,95 +317,152 @@
                 };
 
                 // 保存到 51job_single_details 影子库 (修复：恢复本地存储写入)
-                chrome.storage.local.get(['51job_single_details', '51job_companies_scraped'], (res) => {
-                    const list = Array.isArray(res['51job_single_details']) ? res['51job_single_details'] : [];
-                    const idx = list.findIndex(item => (item['职位ID'] || item.jobId) === String(jobId));
-                    if (idx >= 0) {
-                        row['创建时间'] = list[idx]['创建时间'] || todayStr;
-                        list[idx] = row;
-                    } else {
-                        list.push(row);
-                    }
-
-                    // 保存企业全景数据
-                    let compList = Array.isArray(res['51job_companies_scraped']) ? res['51job_companies_scraped'] : [];
-                    const cId = row['公司ID'];
-                    const cFullName = row['公司全称'] || row['公司名称'];
-
-                    let currentCompData = null;
-                    if (cId || cFullName) {
-                        const compData = {
-                            '公司ID': cId || '',
-                            '公司全称': cFullName || '',
-                            '公司名称': row['公司名称'] || '',
-                            '法定代表人': row['法定代表人'] || '',
-                            '成立日期': row['成立日期'] || '',
-                            '企业类型': row['企业类型'] || '',
-                            '经营状态': row['经营状态'] || '',
-                            '注册资金': row['注册资金'] || '',
-                            '公司行业': row['公司行业'] || '',
-                            '公司规模': row['公司规模'] || '',
-                            '公司福利': row['公司福利'] || '',
-                            '详细完整地址': row['详细完整地址'] || '',
-                            '企业资质标签': row['企业资质标签'] || '',
-                            '平台': '51job',
-                            'platform': '51job',
-                            'sourcePlatform': '51job',
-                            '数据来源': '51job_single_details_company_card',
-                            'dataSource': '51job_single_details_company_card',
-                            '更新时间': new Date().toLocaleString(),
-                            '抓取时间': row['抓取时间'] || new Date().toLocaleString()
-                        };
-                        currentCompData = compData;
-
-                        const cIdx = compList.findIndex(c => {
-                            const cidMatch = cId && (String(c['公司ID']) === String(cId) || (c.coinfo && String(c.coinfo.coid || c.coinfo.ctmId) === String(cId)));
-                            const cnameMatch = !cId && ((c['公司全称'] && c['公司全称'] === cFullName) || (c['公司名称'] && c['公司名称'] === cFullName));
-                            return cidMatch || cnameMatch;
-                        });
-
-                        if (cIdx >= 0) {
-                            compList[cIdx] = { ...compList[cIdx], ...compData };
-                        } else {
-                            compData['创建时间'] = compData['更新时间'];
-                            compList.push(compData);
-                        }
-                    }
-
-                    // 写入扩展程序本地缓存
-                    chrome.storage.local.set({
-                        '51job_single_details': list,
-                        '51job_companies_scraped': compList
-                    }, () => {
-                        console.log(`[51job Detail] 职位详情已保存到 51job_single_details: ${row['职位名称']} (${jobId})`);
-                    });
-
-                    const wasAlreadyScraped = hasScrapedThisPage;
-                    hasScrapedThisPage = true;
-                    if (!isSilent && !wasAlreadyScraped) {
-                        showToast('✅ 51job职位详情已自动抓取，关键数据已同步至主库！');
-                    } else if (isSilent === false && wasAlreadyScraped) {
-                        showToast('✅ 51job职位详情已重新抓取，关键数据已同步至主库！');
-                    }
-                    console.log(`[51job Detail] 职位详情已成功抓取: ${row['职位名称']} (${jobId})`);
-
-                    // 尝试推送职位详情到本地服务器
-                    const rowToSync = {
-                        ...row,
-                        companyCard: currentCompData
+                const cId = row['公司ID'];
+                const cFullName = row['公司全称'] || row['公司名称'];
+                const nowStr = new Date().toLocaleString();
+                let currentCompData = null;
+                if (cId || cFullName) {
+                    currentCompData = {
+                        '公司ID': cId || '',
+                        '公司全称': cFullName || '',
+                        '公司名称': row['公司名称'] || '',
+                        '法定代表人': row['法定代表人'] || '',
+                        '成立日期': row['成立日期'] || '',
+                        '企业类型': row['企业类型'] || '',
+                        '经营状态': row['经营状态'] || '',
+                        '注册资金': row['注册资金'] || '',
+                        '公司行业': row['公司行业'] || '',
+                        '公司规模': row['公司规模'] || '',
+                        '公司福利': row['公司福利'] || '',
+                        '详细完整地址': row['详细完整地址'] || '',
+                        '企业资质标签': row['企业资质标签'] || '',
+                        '平台': '51job',
+                        'platform': '51job',
+                        'sourcePlatform': '51job',
+                        '数据来源': '51job_single_details_company_card',
+                        'dataSource': '51job_single_details_company_card',
+                        '更新时间': nowStr,
+                        '抓取时间': row['抓取时间'] || nowStr
                     };
-                    JobPilotApi.fetch('/api/job-details', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify([rowToSync])
-                    }).catch(() => {});
+                }
+
+                const rowToSync = {
+                    ...row,
+                    companyCard: currentCompData
+                };
+
+                // 1. 独立推送职位详情到本地服务器（不阻塞于 chrome.storage.local）
+                const serverSyncPromise = (async () => {
+                    if (typeof JobPilotApi === 'undefined' || typeof JobPilotApi.fetch !== 'function') {
+                        return { synced: false, error: 'JobPilotApi 不可用' };
+                    }
+                    try {
+                        const resp = await JobPilotApi.fetch('/api/job-details', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify([rowToSync])
+                        });
+                        let data = null;
+                        try { data = await resp.json(); } catch (e) {}
+                        if (!resp.ok || (data && data.success === false)) {
+                            return { synced: false, error: (data && (data.error || data.message)) || `HTTP ${resp.status}` };
+                        }
+                        return { synced: true, data };
+                    } catch (e) {
+                        return { synced: false, error: e && e.message ? e.message : String(e) };
+                    }
+                })();
+
+                // 2. 独立写入扩展本地缓存（带 lastError 保护与超时兜底）
+                const storageSavePromise = new Promise((resolve) => {
+                    let settled = false;
+                    const done = (r) => { if (!settled) { settled = true; clearTimeout(tid); resolve(r); } };
+                    const tid = setTimeout(() => done({ saved: false, error: 'timeout' }), 6000);
+                    try {
+                        chrome.storage.local.get(['51job_single_details', '51job_companies_scraped'], (res) => {
+                            if (chrome.runtime && chrome.runtime.lastError) {
+                                done({ saved: false, error: chrome.runtime.lastError.message });
+                                return;
+                            }
+                            try {
+                                const safeRes = (res && typeof res === 'object') ? res : {};
+                                const list = Array.isArray(safeRes['51job_single_details']) ? safeRes['51job_single_details'] : [];
+                                const idx = list.findIndex(item => item && (item['职位ID'] || item.jobId) === String(jobId));
+                                if (idx >= 0) {
+                                    row['创建时间'] = list[idx]['创建时间'] || todayStr;
+                                    list[idx] = row;
+                                } else {
+                                    list.push(row);
+                                }
+
+                                let compList = Array.isArray(safeRes['51job_companies_scraped']) ? safeRes['51job_companies_scraped'] : [];
+                                if (currentCompData) {
+                                    const cIdx = compList.findIndex(c => {
+                                        if (!c) return false;
+                                        const cidMatch = cId && (String(c['公司ID']) === String(cId) || (c.coinfo && String(c.coinfo.coid || c.coinfo.ctmId) === String(cId)));
+                                        const cnameMatch = !cId && ((c['公司全称'] && c['公司全称'] === cFullName) || (c['公司名称'] && c['公司名称'] === cFullName));
+                                        return cidMatch || cnameMatch;
+                                    });
+                                    if (cIdx >= 0) {
+                                        compList[cIdx] = { ...compList[cIdx], ...currentCompData };
+                                    } else {
+                                        compList.push({ ...currentCompData, '创建时间': nowStr });
+                                    }
+                                }
+
+                                chrome.storage.local.set({
+                                    '51job_single_details': list,
+                                    '51job_companies_scraped': compList
+                                }, () => {
+                                    done({ saved: !(chrome.runtime && chrome.runtime.lastError) });
+                                });
+                            } catch (innerErr) {
+                                done({ saved: false, error: innerErr.message });
+                            }
+                        });
+                    } catch (outerErr) {
+                        done({ saved: false, error: outerErr.message });
+                    }
                 });
+
+                const [serverResult] = await Promise.all([serverSyncPromise, storageSavePromise]);
+
+                const wasAlreadyScraped = hasScrapedThisPage;
+                hasScrapedThisPage = true;
+                if (!isSilent && !wasAlreadyScraped) {
+                    showToast(serverResult.synced ? '✅ 51job职位详情已自动抓取并同步至本地看板！' : '⚠️ 51job详情已抓取，但本地看板同步失败');
+                } else if (isSilent === false && wasAlreadyScraped) {
+                    showToast('✅ 51job职位详情已重新抓取并同步！');
+                }
+
+                const isExpired = Boolean(
+                    (serverResult.data && serverResult.data.stats && serverResult.data.stats.expiredCount > 0) ||
+                    (!row['公司全称'] && !row['职位名称'] && !row['公司名称']) ||
+                    /职位已关闭|职位已失效|职位已下线|暂停招聘|职位已下架/.test(row['招聘状态'] || '')
+                );
+                try {
+                    chrome.runtime.sendMessage({
+                        action: 'JOB_DETAIL_SYNCED',
+                        payload: {
+                            platform: '51job',
+                            jobId: String(jobId),
+                            title: row['职位名称'] || '',
+                            companyName: row['公司全称'] || row['公司名称'] || '',
+                            serverSynced: serverResult.synced,
+                            isExpired,
+                            error: serverResult.error || null
+                        }
+                    }).catch(() => {});
+                } catch (e) {}
+
+                return { serverSynced: serverResult.synced, isExpired };
 
             } catch (err) {
                 console.error('[51job Detail] 抓取职位详情报错:', err);
                 if (!isSilent) {
                     showToast('❌ 51job详情抓取报错: ' + err.message);
                 }
+                return { serverSynced: false, isExpired: false };
             }
         }
 
@@ -398,8 +470,9 @@
         setTimeout(() => {
             if (!hasScrapedThisPage) {
                 requestApiCache();
-                setTimeout(() => {
-                    scrapeSinglePage(window.self !== window.top);
+                setTimeout(async () => {
+                    await scrapeSinglePage(window.self !== window.top);
+                    schedule51JobAutoCloseIfNeeded();
                 }, 300);
             }
         }, 2000);

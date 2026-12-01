@@ -11,7 +11,8 @@
     "notifications",
     "sidePanel",
     "downloads",
-    "debugger"
+    "debugger",
+    "alarms"
   ],
   "host_permissions": [
     "*://*.zhipin.com/*",
@@ -185,7 +186,8 @@
     {
       "matches": [
         "http://localhost/*",
-        "http://127.0.0.1/*"
+        "http://127.0.0.1/*",
+        "https://job-dashboard-bgr.pages.dev/*"
       ],
       "js": [
         "content_scripts/dashboard_isolated.js"
