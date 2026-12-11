@@ -61,6 +61,13 @@
 
     const RISK_MSG_REGEX = /验证|异常|频繁|安全|风控|行为|滑动|受限|封禁|verify|captcha/i;
     const RISK_CODES = new Set([9, 35, 36, 37, 403, 429]);
+    const IGNORED_URL_REGEX = /apm-fe\.zhipin\.com|actionLog|httpMetrics|\/header\.json|\/footer\.json|\/cityGroup\.json|\/toggle\/all|\/flag-list\.json|\/defaultcity\.json|\/city\/site\.json|\/filter\/conditions\.json|\/webtopbanner\/|\/agreement\/|\/notify\/setting|getEduWarnCard|\/vip\/info|\/tdk\.json|\/seo\/data\.json|\/sidebar\.json|\/querybar\.json/i;
+    const CORE_JOB_API_REGEX = /zpgeek\/(?:job\/detail|pc\/recommend\/job\/list|search\/joblist)|joblist\.json|job\/detail\.json/i;
+
+    function shouldInterceptUrl(urlStr) {
+        if (!urlStr || IGNORED_URL_REGEX.test(urlStr)) return false;
+        return urlStr.includes('wapi/') || urlStr.includes('job') || urlStr.includes('geek');
+    }
 
     function handleApiResponseText(urlStr, text) {
         if (!text) return;
@@ -69,9 +76,15 @@
             if (!json || typeof json !== 'object') return;
 
             // 检测 Boss 接口层面的风控响应（如 code: 37 滑块验证等）
+            // 仅对核心职位接口启用 bizCode 强熔断，避免非核心业务接口误触发
             if (urlStr && urlStr.includes('wapi/') && json.code !== undefined && json.code !== 0) {
                 const msg = String(json.message || json.msg || '');
-                if (RISK_CODES.has(Number(json.code)) || RISK_MSG_REGEX.test(msg) || (json.zpData && json.zpData.bizCode)) {
+                const isCoreApi = CORE_JOB_API_REGEX.test(urlStr);
+                if (
+                    RISK_CODES.has(Number(json.code)) ||
+                    RISK_MSG_REGEX.test(msg) ||
+                    (isCoreApi && json.zpData && json.zpData.bizCode)
+                ) {
                     emitToIsolated('BOSS_RISK_CONTROL', urlStr, {
                         code: json.code,
                         message: msg || `接口返回异常状态码 (${json.code})`
@@ -102,7 +115,7 @@
                 const urlStr = typeof args[0] === 'string'
                     ? args[0]
                     : (args[0] && args[0].url ? args[0].url : String(args[0] || ''));
-                if (urlStr.includes('wapi/') || urlStr.includes('job') || urlStr.includes('geek')) {
+                if (shouldInterceptUrl(urlStr)) {
                     response.clone().text().then(text => {
                         handleApiResponseText(urlStr, text);
                     }).catch(() => {});
@@ -130,7 +143,7 @@
             this.addEventListener('load', () => {
                 try {
                     const urlStr = xhrUrlMap.get(this) || this.responseURL || '';
-                    if (!urlStr.includes('wapi/') && !urlStr.includes('job') && !urlStr.includes('geek')) {
+                    if (!shouldInterceptUrl(urlStr)) {
                         return;
                     }
                     const text = this.responseType === 'json'

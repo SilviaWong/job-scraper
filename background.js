@@ -133,15 +133,13 @@ async function ensureDebuggerAttached(tabId) {
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function dispatchNativeClick(tabId, targetX, targetY) {
-  await ensureDebuggerAttached(tabId);
+// 分步模拟自然鼠标移动轨迹 (isTrusted: true)，并记录最后光标位置
+async function moveMouseNatively(tabId, targetX, targetY, steps = 4) {
   const map = await getSessionMap('attached_debugger_tabs');
   const state = map[String(tabId)] || { lastX: 260, lastY: 240 };
   const startX = state.lastX;
   const startY = state.lastY;
 
-  // 分步模拟自然鼠标移动轨迹 (isTrusted: true)
-  const steps = 4;
   for (let i = 1; i <= steps; i++) {
     const progress = i / steps;
     const jitterX = i < steps ? (Math.random() - 0.5) * 14 : 0;
@@ -156,8 +154,41 @@ async function dispatchNativeClick(tabId, targetX, targetY) {
     await sleepMs(18 + Math.floor(Math.random() * 24));
   }
 
-  map[String(tabId)] = { lastX: targetX, lastY: targetY };
-  await setSessionMap('attached_debugger_tabs', map);
+  const latest = await getSessionMap('attached_debugger_tabs');
+  latest[String(tabId)] = { lastX: targetX, lastY: targetY };
+  await setSessionMap('attached_debugger_tabs', latest);
+  return { startX, startY };
+}
+
+// 原生滚轮：先把光标移入目标区域，再派发若干个 mouseWheel 刻度 (isTrusted: true)
+async function dispatchNativeWheel(tabId, targetX, targetY, deltas) {
+  await ensureDebuggerAttached(tabId);
+  const map = await getSessionMap('attached_debugger_tabs');
+  const state = map[String(tabId)] || { lastX: 260, lastY: 240 };
+  const dist = Math.hypot(targetX - state.lastX, targetY - state.lastY);
+  if (dist > 6) {
+    const steps = Math.min(7, Math.max(2, Math.round(dist / 90)));
+    await moveMouseNatively(tabId, targetX, targetY, steps);
+    await sleepMs(60 + Math.floor(Math.random() * 120));
+  }
+
+  for (let i = 0; i < deltas.length; i++) {
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: targetX,
+      y: targetY,
+      deltaX: 0,
+      deltaY: deltas[i]
+    });
+    if (i < deltas.length - 1) {
+      await sleepMs(28 + Math.floor(Math.random() * 55));
+    }
+  }
+}
+
+async function dispatchNativeClick(tabId, targetX, targetY) {
+  await ensureDebuggerAttached(tabId);
+  await moveMouseNatively(tabId, targetX, targetY, 4);
 
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
     type: 'mousePressed',
@@ -451,13 +482,16 @@ async function openPlatformTab(platform, request, sender, options = {}) {
   return { success: true, tabId: tab.id };
 }
 
-async function forwardPlatformData(platform, returnAction, data) {
+async function forwardPlatformData(platform, returnAction, data, sender = null) {
   const { callerTabId } = await getPlatformTabState(platform);
-  if (callerTabId) {
-    await chrome.tabs.sendMessage(callerTabId, {
-      action: returnAction,
-      data
-    }).catch((err) => console.error(`转发 ${platform} 数据失败:`, err));
+  // new_tab 模式转发给 callerTabId；iframe 模式未调用 OPEN_TAB，回退转发给同标签页顶层 frame (frameId: 0)
+  const targetTabId = callerTabId || (sender && sender.tab ? sender.tab.id : null);
+  if (targetTabId) {
+    await chrome.tabs.sendMessage(
+      targetTabId,
+      { action: returnAction, data },
+      { frameId: 0 }
+    ).catch((err) => console.error(`转发 ${platform} 数据失败:`, err));
   }
   return { success: true };
 }
@@ -544,7 +578,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
   if (request.action === '51JOB_DATA_EXTRACTED') {
-    forwardPlatformData('51job', '51JOB_DATA_RETURNED', request.data)
+    forwardPlatformData('51job', '51JOB_DATA_RETURNED', request.data, sender)
       .then(sendResponse)
       .catch(() => sendResponse({ success: false }));
     return true;
@@ -634,6 +668,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return false;
     }
     dispatchNativeClick(tabId, request.x, request.y)
+      .then(() => sendResponse({ success: true }))
+      .catch(async (err) => {
+        const map = await getSessionMap('attached_debugger_tabs');
+        delete map[String(tabId)];
+        await setSessionMap('attached_debugger_tabs', map);
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (request.action === 'BOSS_DEBUGGER_WHEEL') {
+    const tabId = sender.tab ? sender.tab.id : null;
+    const deltas = Array.isArray(request.deltas)
+      ? request.deltas.filter((d) => typeof d === 'number' && isFinite(d)).slice(0, 6).map((d) => Math.max(-400, Math.min(400, Math.round(d))))
+      : [];
+    if (!tabId || typeof request.x !== 'number' || typeof request.y !== 'number' || deltas.length === 0) {
+      sendResponse({ success: false, error: '无效的标签页、坐标或滚动量' });
+      return false;
+    }
+    dispatchNativeWheel(tabId, Math.round(request.x), Math.round(request.y), deltas)
       .then(() => sendResponse({ success: true }))
       .catch(async (err) => {
         const map = await getSessionMap('attached_debugger_tabs');

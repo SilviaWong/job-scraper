@@ -144,6 +144,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const openModeContainer = document.getElementById('open-mode-container');
         const openModeLabel = document.getElementById('open-mode-label');
         const openModeSelect = document.getElementById('unified-open-mode');
+        if (openModeSelect && !openModeSelect.dataset.boundChange) {
+            openModeSelect.dataset.boundChange = '1';
+            openModeSelect.addEventListener('change', () => {
+                openModeSelect.dataset.userChanged = '1';
+            });
+        }
         const bossListOnlyContainer = document.getElementById('boss-list-only-container');
         const settingsSection = document.querySelector('.settings');
 
@@ -192,7 +198,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (openModeLabel) openModeLabel.textContent = '51job 详情打开方式：';
                 if (openModeSelect) {
                     openModeSelect.disabled = false;
-                    openModeSelect.title = '';
+                    if (!openModeSelect.dataset.userChanged) {
+                        openModeSelect.value = 'new_tab';
+                    }
+                    openModeSelect.title = '推荐使用后台新标签页，降低 iframe 被 51job 风控检测的概率';
                 }
             } else {
                 if (openModeContainer) openModeContainer.style.display = 'none';
@@ -316,7 +325,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function executeStart(targetAction) {
         const openModeSelect = document.getElementById('unified-open-mode');
-        const openMode = openModeSelect ? openModeSelect.value : 'iframe';
+        const openMode = openModeSelect ? openModeSelect.value : 'new_tab';
         const skipScrapedCheck = document.getElementById('unified-skip-scraped');
         const bossListOnlyCheck = document.getElementById('boss-list-only');
         const bossNativeClickCheck = document.getElementById('boss-native-click');

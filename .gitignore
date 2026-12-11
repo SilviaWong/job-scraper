@@ -11,7 +11,7 @@ yarn-error.log*
 
 # Test fixtures and temporary scratch files
 tests/scratch/
-tests/fixtures/*.html
+tests/fixtures/
 
 # Editor & OS files
 .vscode/

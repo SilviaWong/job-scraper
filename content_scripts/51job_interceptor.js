@@ -48,35 +48,19 @@
         Function.prototype.toString = customToString;
     } catch (e) {}
 
-    // 3. 干掉 51job 反调试 debugger
-    const originalFunction = window.Function;
-    const customFunction = new Proxy(originalFunction, {
-        construct(target, args) {
-            if (args.length > 0 && typeof args[args.length - 1] === 'string' && args[args.length - 1].includes('debugger')) {
-                return function() {}; 
-            }
-            return new target(...args);
-        },
-        apply(target, thisArg, args) {
-            if (args.length > 0 && typeof args[args.length - 1] === 'string' && args[args.length - 1].includes('debugger')) {
-                return function() {}; 
-            }
-            return target.apply(thisArg, args);
-        }
-    });
-    maskAsNative(customFunction, originalFunction);
-    window.Function = customFunction;
-
-    // 4. 双通道发送事件：首选隐蔽 CustomEvent，兼顾兼容 window.postMessage
-    function emitPayload(payload, targetWindow = window) {
+    // 3. 仅通过隐蔽 CustomEvent 向同窗口的 Isolated World 发送数据
+    //    （跨 iframe 通信由 Isolated World 通过 chrome.runtime.sendMessage 经 background 转发，避免双通道重复处理及 postMessage 暴露）
+    function emitPayload(payload) {
         try {
             const detailStr = JSON.stringify(payload);
             window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_NAME, { detail: detailStr }));
         } catch (e) {}
+    }
 
-        try {
-            targetWindow.postMessage(payload, '*');
-        } catch (e) {}
+    const TARGET_API_REGEX = /api\/job\/search-pc|api\/pc\/open\/noauth\/jobs\/job-pcdetail\/|api\/pc\/open\/noauth\/company-info\/pc-info/i;
+
+    function shouldInterceptUrl(urlStr) {
+        return typeof urlStr === 'string' && TARGET_API_REGEX.test(urlStr);
     }
 
     function handleInterceptedJson(url, json) {
@@ -84,24 +68,26 @@
         const urlStr = String(url || '');
 
         // 拦截列表页 JSON (search-pc API)
-        // 修复：移除原先 >= 10 的硬编码过滤，只要是主 search-pc 接口返回的合法 items 均正常提取
         if (urlStr.includes('api/job/search-pc') && json.resultbody && json.resultbody.job && Array.isArray(json.resultbody.job.items)) {
             const items = json.resultbody.job.items;
+            const totalCount = json.resultbody.job.totalJobCount || json.resultbody.job.totalCount || json.resultbody.job.totalcount || items.length;
+            // 缓存最新一页列表数据，防止 document_end 注入的 isolated 脚本错过首屏请求
+            window.__51JOB_LIST_DATA__ = items;
+            window.__51JOB_LIST_TOTAL__ = totalCount;
             emitPayload({
                 type: '51JOB_LIST_DATA',
                 data: items,
-                totalCount: json.resultbody.job.totalJobCount || json.resultbody.job.totalCount || items.length
+                totalCount: totalCount
             });
         }
         // 拦截详情页 JSON (job-pcdetail API)
         else if (urlStr.includes('api/pc/open/noauth/jobs/job-pcdetail/') && json.resultbody && json.resultbody.detailJobInfo) {
             window.__51JOB_DETAIL_DATA__ = json.resultbody;
-            const targetWin = (window !== window.parent) ? window.parent : window;
             emitPayload({
                 type: '51JOB_DETAIL_DATA',
-                jobId: json.resultbody.detailJobInfo.jobId,
+                jobId: String(json.resultbody.detailJobInfo.jobId),
                 data: json.resultbody
-            }, targetWin);
+            });
         }
         // 拦截公司详情 JSON (company-info API)
         else if (urlStr.includes('api/pc/open/noauth/company-info/pc-info') && json.resultbody) {
@@ -114,34 +100,25 @@
 
             window.__51JOB_COMPANY_DATA__ = json.resultbody;
             const coId = (json.resultbody.coinfo) ? (json.resultbody.coinfo.coid || json.resultbody.coinfo.ctmId) : null;
-            const targetWin = (window !== window.parent) ? window.parent : window;
             emitPayload({
                 type: '51JOB_COMPANY_DATA',
                 coId: coId,
                 data: json.resultbody
-            }, targetWin);
+            });
         }
     }
 
-    // 监听 Isolated World 的数据请求
+    // 监听 Isolated World 的缓存拉取请求（同时返回列表、详情、公司三类缓存）
     function handleCacheRequest() {
-        let extracted = {};
-        if (window.__51JOB_DETAIL_DATA__) {
-            extracted = window.__51JOB_DETAIL_DATA__;
-        }
-        emitPayload({ 
-            type: '51JOB_API_CACHE_RETURNED', 
-            data: extracted,
+        emitPayload({
+            type: '51JOB_API_CACHE_RETURNED',
+            data: window.__51JOB_DETAIL_DATA__ || {},
             detailData: window.__51JOB_DETAIL_DATA__ || null,
-            companyData: window.__51JOB_COMPANY_DATA__ || null
+            companyData: window.__51JOB_COMPANY_DATA__ || null,
+            listData: Array.isArray(window.__51JOB_LIST_DATA__) ? window.__51JOB_LIST_DATA__ : null,
+            listTotalCount: window.__51JOB_LIST_TOTAL__ || 0
         });
     }
-
-    window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === '51JOB_REQUEST_API_CACHE') {
-            handleCacheRequest();
-        }
-    });
 
     window.addEventListener(BRIDGE_EVENT_NAME, (event) => {
         try {
@@ -152,7 +129,7 @@
         } catch (e) {}
     });
 
-    // 5. 拦截 Fetch (带 toString 原生指纹伪装)
+    // 5. 拦截 Fetch (带 toString 原生指纹伪装，仅解析目标职位/公司接口)
     const originalFetch = window.fetch;
     if (typeof originalFetch === 'function') {
         const hookedFetch = async function(...args) {
@@ -160,7 +137,7 @@
             try {
                 const url = args[0] instanceof Request ? args[0].url : args[0];
                 const urlStr = String(url || '');
-                if (urlStr.includes('api/job/') || urlStr.includes('api/pc/open/')) {
+                if (shouldInterceptUrl(urlStr)) {
                     response.clone().text().then(text => {
                         try { handleInterceptedJson(urlStr, JSON.parse(text)); } catch (e) {}
                     }).catch(() => {});
@@ -171,7 +148,7 @@
         window.fetch = maskAsNative(hookedFetch, originalFetch);
     }
 
-    // 6. 拦截 XHR (使用 WeakMap 记录 URL，不向 XHR 实例写入 _interceptUrl 自定义属性)
+    // 6. 拦截 XHR (使用 WeakMap 记录 URL，不向 XHR 实例写入自定义属性)
     const xhrUrlMap = new WeakMap();
     const originalXHRSend = XMLHttpRequest.prototype.send;
     const originalXHROpen = XMLHttpRequest.prototype.open;
@@ -188,7 +165,7 @@
             this.addEventListener('load', () => {
                 try {
                     const urlStr = xhrUrlMap.get(this) || this.responseURL || '';
-                    if (urlStr.includes('api/job/') || urlStr.includes('api/pc/open/')) {
+                    if (shouldInterceptUrl(urlStr)) {
                         const text = this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText;
                         if (text) handleInterceptedJson(urlStr, JSON.parse(text));
                     }

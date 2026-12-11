@@ -85,6 +85,41 @@
         return String(str).replace(/"/g, '""').trim();
     }
 
+    // 检测 Boss 自定义加密字体私有区字符（如薪资中的 \uE031~\uE03A）
+    function containsPuaChars(str) {
+        return typeof str === 'string' && /[\uE000-\uF8FF]/.test(str);
+    }
+
+    // 优先使用 API 明文薪资；仅当 DOM 薪资不含 PUA 加密乱码时才作为兜底
+    function pickCleanSalary(apiSalary, domSalary) {
+        const apiClean = cleanStr(apiSalary);
+        if (apiClean && !containsPuaChars(apiClean)) return apiClean;
+        const domClean = cleanStr(domSalary);
+        if (domClean && !containsPuaChars(domClean)) return domClean;
+        return apiClean || '';
+    }
+
+    // 清洗技能标签中的 '+' 号（Boss 前端列表渲染会把空格编码为 '+'，如 SQL+Server）
+    function cleanSkillTag(str) {
+        return cleanStr(str).replace(/\+/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    // 安全提取 JD 描述纯文本，排除内嵌 <style> 及隐藏反爬水印（BOSS直聘 / kanzhun）
+    function extractCleanDescText(descNode) {
+        if (!descNode) return '';
+        try {
+            const rendered = typeof descNode.innerText === 'string' ? descNode.innerText.trim() : '';
+            if (rendered) {
+                return cleanMultiLineStr(rendered);
+            }
+            const clone = descNode.cloneNode(true);
+            clone.querySelectorAll('style, script').forEach(el => el.remove());
+            return cleanMultiLineStr(clone.textContent || '');
+        } catch (e) {
+            return cleanMultiLineStr(descNode.innerText || descNode.textContent || '');
+        }
+    }
+
     function extractJobIdFromRow(d) {
         if (!d || typeof d !== 'object') return '';
         return cleanStr(
@@ -262,6 +297,7 @@
         currentProcessingJobId = null;
         currentStepToken++;
         clearAllTimers();
+        cancelDetailPanelReading();
         detachNativeDebugger();
 
         const msg = `🚨 风控熔断: ${reason || '检测到验证请求'}，已自动暂停！`;
@@ -297,6 +333,7 @@
                 currentProcessingJobId = null;
                 currentStepToken++;
                 clearAllTimers();
+                cancelDetailPanelReading();
                 detachNativeDebugger();
                 notifyPopupStatus('已暂停');
             } else if (request.action === 'boss_clear') {
@@ -467,6 +504,8 @@
         }
 
         const job = data.jobInfo || {};
+        const boss = data.bossInfo || {};
+        const brand = data.brandComInfo || {};
         const jobId = cleanStr(job.encryptId) || currentProcessingJobId;
 
         if (!jobId || (currentProcessingJobId && jobId !== currentProcessingJobId)) {
@@ -481,12 +520,45 @@
             row.jobDetail = json;
         } else {
             // Fallback: if we didn't catch the list API, just save the detail JSON directly
-            row = { ...json };
+            row = { ...json, jobDetail: json };
         }
+
+        const detailSkills = Array.isArray(job.showSkills)
+            ? job.showSkills.map(cleanSkillTag).filter(Boolean)
+            : (typeof job.showSkills === 'string' ? job.showSkills.split(',').map(cleanSkillTag).filter(Boolean) : []);
+        const detailWelfare = Array.isArray(brand.labels)
+            ? brand.labels.map(cleanStr).filter(Boolean)
+            : [];
+        const listLocation = [row.cityName, row.areaDistrict, row.businessDistrict].filter(Boolean).join('·');
+        const activeDesc = boss.activeTimeDesc || (boss.bossOnline ? '在线' : '');
 
         row.jobId = jobId;
         row['职位ID'] = jobId;
-        row['职位名称'] = row['职位名称'] || cleanStr(job.jobName) || '';
+        row['职位名称'] = row['职位名称'] || cleanStr(job.jobName) || cleanStr(row.jobName) || '';
+        row['薪资待遇'] = pickCleanSalary(job.salaryDesc || row.salaryDesc, row['薪资待遇']);
+        row['工作地点'] = row['工作地点'] || listLocation || cleanStr(job.locationName) || '';
+        row['工作经验'] = row['工作经验'] || cleanStr(job.experienceName) || cleanStr(row.jobExperience) || '';
+        row['学历要求'] = row['学历要求'] || cleanStr(job.degreeName) || cleanStr(row.jobDegree) || '';
+        row['职位描述'] = cleanMultiLineStr(job.postDescription) || row['职位描述'] || '';
+        row['技能标签'] = detailSkills.join(',') || row['技能标签'] || (Array.isArray(row.skills) ? row.skills.join(',') : '');
+        row['招聘状态'] = cleanStr(job.jobStatusDesc) || row['招聘状态'] || '';
+        row['公司名称'] = cleanStr(brand.brandName) || cleanStr(boss.brandName) || cleanStr(row.brandName) || row['公司名称'] || '';
+        row['公司全称'] = row['公司全称'] || row['公司名称'] || '';
+        row['公司行业'] = cleanStr(brand.industryName) || cleanStr(row.brandIndustry) || row['公司行业'] || '';
+        row['公司规模'] = cleanStr(brand.scaleName) || cleanStr(row.brandScaleName) || row['公司规模'] || '';
+        row['公司福利'] = detailWelfare.join(',') || row['公司福利'] || (Array.isArray(row.welfareList) ? row.welfareList.join(',') : '');
+        row['HR姓名'] = cleanStr(boss.name) || cleanStr(row.bossName) || row['HR姓名'] || '';
+        row['HR职位'] = cleanStr(boss.title) || cleanStr(row.bossTitle) || row['HR职位'] || '';
+        row['HR活跃度'] = formatActiveTime(activeDesc) || row['HR活跃度'] || '';
+        row['详细完整地址'] = cleanStr(job.address) || row['详细完整地址'] || '';
+        row['详细地址'] = cleanStr(job.address) || row['详细地址'] || '';
+        row['职位链接'] = row['职位链接'] || `https://www.zhipin.com/job_detail/${jobId}.html`;
+        if (brand.encryptBrandId && !row.encryptBrandId) row.encryptBrandId = brand.encryptBrandId;
+        if (data.securityId && !row.securityId) row.securityId = data.securityId;
+        if (data.lid && !row.lid) row.lid = data.lid;
+        if (detailWelfare.length > 0 && (!Array.isArray(row.welfareList) || row.welfareList.length === 0)) {
+            row.welfareList = detailWelfare;
+        }
         row.platform = 'boss';
         row.dataSource = 'boss_scraped_v2';
         row['平台'] = 'boss';
@@ -925,22 +997,198 @@
         }
     }
 
-    // 模拟真人在右侧职位详情面板内向下滑动阅读 JD
-    function simulateDetailPanelScroll() {
-        try {
-            const detailScrollContainer =
-                document.querySelector('.job-detail-box .job-detail-body') ||
-                document.querySelector('.job-detail-box') ||
-                document.querySelector('.job-detail-container');
-            if (!detailScrollContainer) return;
+    // ==========================================
+    // 拟人化右侧详情面板阅读滚动
+    // 多段「滚轮拨动 → 停顿阅读」，偶尔回滚重读，到底后停留；
+    // 优先使用 chrome.debugger 原生滚轮 (isTrusted)，失败时降级为缓动 scrollTop 动画
+    // ==========================================
+    let detailReadSession = null;
+    let detailReadSeq = 0;
 
-            const delta = getRandomInt(180, 380);
-            if (typeof detailScrollContainer.scrollBy === 'function') {
-                detailScrollContainer.scrollBy({ top: delta, behavior: 'smooth' });
-            } else {
-                detailScrollContainer.scrollTop += delta;
+    function cancelDetailPanelReading() {
+        if (detailReadSession) {
+            detailReadSession.cancelled = true;
+            detailReadSession = null;
+        }
+    }
+
+    function isReadSessionAlive(session) {
+        return !!session && !session.cancelled && isRunning && detailReadSession === session;
+    }
+
+    function sleepMs(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function isScrollableY(el) {
+        if (!el || el === document.body || el === document.documentElement) return false;
+        if (el.scrollHeight - el.clientHeight <= 20) return false;
+        try {
+            const oy = getComputedStyle(el).overflowY;
+            return oy === 'auto' || oy === 'scroll' || oy === 'overlay';
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // 动态定位右侧详情真正可滚动的容器：从 JD 描述节点向上查找，兜底检查常见容器
+    function findDetailScrollContainer() {
+        const root = document.querySelector('.job-detail-box') || document.querySelector('.job-detail-container');
+        if (!root) return null;
+
+        const descNode = root.querySelector('.job-detail-body .desc, .job-sec-text, .job-detail-section .desc, .job-detail-body');
+        let node = descNode;
+        while (node && node !== document.body) {
+            if (isScrollableY(node)) return node;
+            node = node.parentElement;
+        }
+
+        const candidates = [
+            root.querySelector('.job-detail-body'),
+            root,
+            document.querySelector('.job-detail-container'),
+            root.parentElement
+        ];
+        for (const c of candidates) {
+            if (isScrollableY(c)) return c;
+        }
+        return null;
+    }
+
+    // 在容器可见区域内选取一个偏中部的随机落点（视口坐标）
+    function pickWheelPoint(el) {
+        try {
+            const r = el.getBoundingClientRect();
+            const left = Math.max(r.left, 0);
+            const top = Math.max(r.top, 0);
+            const right = Math.min(r.right, window.innerWidth);
+            const bottom = Math.min(r.bottom, window.innerHeight);
+            if (right - left < 40 || bottom - top < 40) return null;
+            return {
+                x: Math.round(left + (right - left) * (0.3 + Math.random() * 0.4)),
+                y: Math.round(top + (bottom - top) * (0.35 + Math.random() * 0.35))
+            };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function sendNativeWheel(x, y, deltas) {
+        return new Promise(resolve => {
+            try {
+                chrome.runtime.sendMessage({ action: 'BOSS_DEBUGGER_WHEEL', x, y, deltas }, (res) => {
+                    if (chrome.runtime.lastError || !res || !res.success) {
+                        resolve(false);
+                    } else {
+                        resolve(true);
+                    }
+                });
+            } catch (e) {
+                resolve(false);
             }
-        } catch (e) {}
+        });
+    }
+
+    // 降级方案：缓动动画修改 scrollTop（逐帧推进，触发的是真实 scroll 事件）
+    function animateScrollBy(el, delta, duration, session) {
+        return new Promise(resolve => {
+            const start = el.scrollTop;
+            const maxTop = el.scrollHeight - el.clientHeight;
+            const target = Math.max(0, Math.min(maxTop, start + delta));
+            const dist = target - start;
+            if (Math.abs(dist) < 1) return resolve();
+            const t0 = performance.now();
+            const step = (now) => {
+                if (!isReadSessionAlive(session) || !el.isConnected) return resolve();
+                const p = Math.min(1, (now - t0) / duration);
+                const eased = 1 - Math.pow(1 - p, 3); // easeOutCubic，接近滚轮惯性
+                el.scrollTop = start + dist * eased;
+                if (p < 1) requestAnimationFrame(step);
+                else resolve();
+            };
+            requestAnimationFrame(step);
+        });
+    }
+
+    // 一次「滚轮拨动」：direction 1 向下 / -1 向上，ticks 为滚轮刻度数
+    async function wheelFlick(el, direction, ticks, session) {
+        const maxTop = el.scrollHeight - el.clientHeight;
+        const room = direction > 0 ? maxTop - el.scrollTop : el.scrollTop;
+        if (room <= 4) return;
+
+        const deltas = [];
+        let total = 0;
+        for (let i = 0; i < ticks && total < room; i++) {
+            const d = getRandomInt(80, 125);
+            deltas.push(direction * d);
+            total += d;
+        }
+
+        const before = el.scrollTop;
+        if (useNativeClick && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+            const point = pickWheelPoint(el);
+            if (point) {
+                const ok = await sendNativeWheel(point.x, point.y, deltas);
+                if (!isReadSessionAlive(session)) return;
+                await sleepMs(getRandomInt(220, 320)); // 等待浏览器平滑滚动动画
+                if (ok && Math.abs(el.scrollTop - before) > 2) return;
+            }
+        }
+        if (!isReadSessionAlive(session)) return;
+        const duration = getRandomInt(220, 380) + deltas.length * getRandomInt(60, 110);
+        await animateScrollBy(el, direction * Math.min(total, room), duration, session);
+    }
+
+    async function runDetailPanelReading(session, initialDelay) {
+        await sleepMs(initialDelay);
+        if (!isReadSessionAlive(session)) return;
+
+        let el = findDetailScrollContainer();
+        if (!el) return;
+
+        // 每次随机只滚动 2~3 次，模拟自然浏览而不持续长时间滚动
+        const scrollCount = getRandomInt(2, 3);
+
+        for (let i = 0; i < scrollCount; i++) {
+            if (!isReadSessionAlive(session)) return;
+
+            if (!el.isConnected) {
+                el = findDetailScrollContainer();
+                if (!el) return;
+            }
+
+            const remaining = (el.scrollHeight - el.clientHeight) - el.scrollTop;
+            if (remaining <= 8) {
+                return;
+            }
+
+            // 非首次滚动时，有 15% 概率轻微向上回滚 1 格模拟重读，其余情况向下滚动随机 1~3 格
+            if (i > 0 && el.scrollTop > 120 && Math.random() < 0.15) {
+                await wheelFlick(el, -1, 1, session);
+            } else {
+                const r = Math.random();
+                const ticks = r < 0.45 ? 1 : (r < 0.85 ? 2 : 3);
+                await wheelFlick(el, 1, ticks, session);
+            }
+
+            if (!isReadSessionAlive(session)) return;
+
+            if (i < scrollCount - 1) {
+                await sleepMs(getRandomInt(700, 1800));
+            }
+        }
+    }
+
+    // 启动一次右侧详情阅读滚动会话（会自动取消上一次会话）
+    function simulateDetailPanelScroll(initialDelay = getRandomInt(500, 1200)) {
+        cancelDetailPanelReading();
+        const session = { id: ++detailReadSeq, cancelled: false };
+        detailReadSession = session;
+        runDetailPanelReading(session, initialDelay)
+            .catch(() => {})
+            .finally(() => {
+                if (detailReadSession === session) detailReadSession = null;
+            });
     }
 
     function getDetailBoxSignature() {
@@ -990,7 +1238,7 @@
 
         const jobName = cleanStr(detailBox.querySelector('.job-name, .job-title')?.textContent);
         const descNode = detailBox.querySelector('.job-detail-body .desc, .job-sec-text, .job-detail-section .desc');
-        const postDescription = descNode ? cleanMultiLineStr(descNode.innerText || descNode.textContent) : '';
+        const postDescription = extractCleanDescText(descNode);
 
         // 校验右侧详情是否确实对应当前正在处理的卡片（防止误读上一张卡片的 DOM 导致跳过当前卡片）
         if (expectedJobId) {
@@ -1018,14 +1266,14 @@
         const actualJobId = currentDetailJobId || expectedJobId;
         if (!jobName && !actualJobId) return null;
 
-        const salary = cleanStr(detailBox.querySelector('.job-salary, .salary')?.textContent);
+        const domSalary = cleanStr(detailBox.querySelector('.job-salary, .salary')?.textContent);
         const tags = Array.from(detailBox.querySelectorAll('.tag-list li, .job-header-info .tag-list span')).map(el => cleanStr(el.textContent)).filter(Boolean);
         const location = tags[0] || '';
         const experience = tags[1] || '';
         const degree = tags[2] || '';
 
-        // 技能标签
-        const skillTags = Array.from(detailBox.querySelectorAll('.job-label-list li, .job-keyword-list li')).map(el => cleanStr(el.textContent)).filter(Boolean);
+        // 技能标签（清洗 '+' 空格编码）
+        const skillTags = Array.from(detailBox.querySelectorAll('.job-label-list li, .job-keyword-list li')).map(el => cleanSkillTag(el.textContent)).filter(Boolean);
 
         // HR 与公司信息
         const bossName = cleanStr(detailBox.querySelector('.job-boss-info .name')?.childNodes[0]?.textContent);
@@ -1040,7 +1288,10 @@
             compName = bossAttr;
         }
 
-        const activeTime = formatActiveTime(detailBox.querySelector('.job-boss-info .boss-active-time')?.textContent);
+        const activeTime = formatActiveTime(
+            detailBox.querySelector('.job-boss-info .boss-active-time')?.textContent ||
+            detailBox.querySelector('.job-boss-info .boss-online-tag')?.textContent
+        );
         const address = cleanStr(detailBox.querySelector('.job-address-desc, .location-address')?.textContent);
 
         // 如果从查看更多链接中抓取到了 securityId 和 lid，补全到缓存中
@@ -1058,18 +1309,21 @@
         if (securityId && !baseRow.securityId) baseRow.securityId = securityId;
         if (lid && !baseRow.lid) baseRow.lid = lid;
 
-        // 构造虚拟详情 JSON，兼容 options.js 和 normalizeJob
+        // 优先使用列表 API 的明文薪资，防止 DOM 自定义字体加密乱码覆盖明文
+        const salary = pickCleanSalary(baseRow.salaryDesc, domSalary);
+
+        // 构造虚拟详情 JSON，兼容 options.js 和 normalizeJob（showSkills 保持数组类型与真实 API 一致）
         const pseudoDetail = {
             zpData: {
                 jobInfo: {
                     encryptId: actualJobId,
                     jobName: jobName || baseRow.jobName || '',
-                    salaryDesc: salary || baseRow.salaryDesc || '',
+                    salaryDesc: salary,
                     experienceName: experience || baseRow.jobExperience || '',
                     degreeName: degree || baseRow.jobDegree || '',
                     locationName: location || baseRow.cityName || '',
                     postDescription: postDescription,
-                    showSkills: skillTags.join(','),
+                    showSkills: skillTags,
                     address: address,
                     securityId: securityId || baseRow.securityId || ''
                 },
@@ -1122,7 +1376,7 @@
         let baseRow = interceptedListJobs.has(jobId) ? JSON.parse(JSON.stringify(interceptedListJobs.get(jobId))) : {};
 
         const jobName = cleanStr(cardEl?.querySelector('.job-name')?.textContent) || job.jobName || baseRow.jobName || '';
-        const salary = cleanStr(cardEl?.querySelector('.job-salary')?.textContent) || baseRow.salaryDesc || '';
+        const salary = pickCleanSalary(baseRow.salaryDesc, cardEl?.querySelector('.job-salary')?.textContent);
         const tagEls = cardEl ? cardEl.querySelectorAll('.tag-list li') : [];
         const tags = Array.from(tagEls).map(el => cleanStr(el.textContent)).filter(Boolean);
         const exp = tags[0] || baseRow.jobExperience || '';
@@ -1296,6 +1550,9 @@
             return;
         }
 
+        // 视线回到左侧列表，结束上一张卡片的详情阅读滚动
+        cancelDetailPanelReading();
+
         const job = currentList[currentIndex];
         refreshJobElementsIfDetached(job);
         highlightJobCard(job.el, 'processing');
@@ -1345,8 +1602,15 @@
                 }
             }
 
-            // 若首张卡片右侧已默认展示详情，直接模拟阅读滚动并读取 DOM，减少一次无意义点击
+            // 若首张卡片右侧已默认展示详情，优先使用已拦截的完整 detail.json（明文薪资 + 完整公司信息），无缓存再回退 DOM
             if (currentIndex === 0) {
+                const initialApiDetail = interceptedDetailJobs.get(job.jobId);
+                if (initialApiDetail) {
+                    console.log(`[Boss Scraper] ⚡ 首卡命中已拦截详情 JSON，模拟阅读并直接保存: ${job.jobId}`);
+                    simulateDetailPanelScroll();
+                    onDetailApiCaptured(initialApiDetail);
+                    return;
+                }
                 const initialDomDetail = extractDetailFromDOM(job.jobId, { requireStrictId: true });
                 if (initialDomDetail && (initialDomDetail['职位名称'] || initialDomDetail['职位描述'])) {
                     simulateDetailPanelScroll();
@@ -1361,23 +1625,21 @@
 
             const preClickSignature = getDetailBoxSignature();
 
-            // 拟人化依次点击卡片触发右侧详情加载（优先使用硬件级原生点击，阻止 <a> 默认跳转新标签页）
+            // 拟人化依次点击卡片触发右侧详情加载：优先点非 <a> 的 .tag-list 区域，彻底避开标题链接跳转
+            const tagListEl = job.el ? job.el.querySelector('.job-info .tag-list, .tag-list') : null;
             const boxEl = (job.el && job.el.matches && job.el.matches('.job-card-box'))
                 ? job.el
                 : (job.el ? job.el.querySelector('.job-card-box') : null);
             const infoEl = job.el ? job.el.querySelector('.job-info, .job-card-left, .job-card-body') : null;
-            const clickTarget = infoEl || boxEl || job.link || job.el;
+            const clickTarget = tagListEl || infoEl || boxEl || job.link || job.el;
 
             sessionDetailClickCount++;
             jobsScrapedSinceRest++;
             performCardClick(clickTarget, true);
 
-            // 点击后短暂等待并模拟真人在右侧详情区向下滑动阅读 JD
-            setTimeout(() => {
-                if (isRunning && isWaitingForDetail && stepToken === currentStepToken) {
-                    simulateDetailPanelScroll();
-                }
-            }, getRandomInt(1100, 1750));
+            // 点击后短暂等待，再模拟真人在右侧详情区分段滑动阅读 JD
+            // （阅读会话独立于 stepToken：详情 API 先返回也不会中断，直到下一张卡片开始处理时才取消）
+            simulateDetailPanelScroll(getRandomInt(1100, 1750));
 
             // 单次充足等待 (3.4s ~ 4.6s)，取消短时二次重点击，大幅降低频控风险
             waitTimer = setTimeout(() => {
@@ -1561,6 +1823,7 @@
         currentProcessingJobId = null;
         const stepToken = ++currentStepToken;
 
+        cancelDetailPanelReading();
         notifyPopupStatus(`正在拟人滚动加载新职位...`);
 
         let tries = 0;
