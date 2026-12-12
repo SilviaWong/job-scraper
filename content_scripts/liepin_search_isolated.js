@@ -637,7 +637,11 @@
         }
     }
 
-    // --- Master 模式 ---
+    if (!isMaster) return;
+
+    // --- Master 模式（支持新版「左列表无限滚动 + 右侧详情卡」与旧版「分页 + iframe」双模式） ---
+    const SEARCH_BRIDGE_EVENT = '__liepin_search_bridge__';
+
     let isRunning = false;
     let isAutoPage = true;
     let openMode = 'iframe';
@@ -645,36 +649,113 @@
     let globalJobQueue = [];
     let domCardQueue = [];
     let currentCardIndex = 0;
+    let lastHasNextPage = null;
+
+    const interceptedListMap = new Map();
+    const interceptedDetailCards = new Map();
 
     let scrapedData = [];
     let scrapedIds = new Set();
+    let blacklistedCompanies = new Set();
     let sessionProcessedIds = new Set();
     let activeIframe = null;
     let jobsScrapedSinceRest = 0;
+    let nextRestLimit = getRandomInt(7, 11);
+    let sessionDetailCount = 0;
+    let nextDeepCooldownLimit = getRandomInt(25, 35);
+    let consecutiveErrors = 0;
 
     let scrapedCompanies = [];
     let scrapedCompIds = new Set();
+
+    let sessionQueuedCardIds = new Set(); // 记录本轮已入队/处理过的所有卡片 ID，防止无限滚动后跳回顶部重复处理
+    let currentStepToken = 0;
+    let isWaitingForDetail = false;
+    let currentWaitingJobId = null;
+    let waitTimer = null;
+    let nextStepTimer = null;
+    let restCountdownTimer = null;
+    let scrollPollTimer = null;
 
     function getRandomInt(min, max) {
         return Math.floor(Math.random() * (max - min + 1)) + min;
     }
 
+    function normalizeCompanyNameForMatch(name) {
+        return cleanStr(name).replace(/[·.()\uff08\uff09\s]/g, '').toLowerCase();
+    }
+
+    function isCompanyBlacklisted(companyName) {
+        if (!companyName || blacklistedCompanies.size === 0) return false;
+        const raw = cleanStr(companyName);
+        const norm = normalizeCompanyNameForMatch(raw);
+        if (!norm) return false;
+        if (blacklistedCompanies.has(raw) || blacklistedCompanies.has(norm)) return true;
+        for (const blk of blacklistedCompanies) {
+            if (blk.length >= 2 && (norm === blk || norm.includes(blk) || blk.includes(norm))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function clearAllTimers() {
+        if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+        if (nextStepTimer) { clearTimeout(nextStepTimer); nextStepTimer = null; }
+        if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+        if (scrollPollTimer) { clearTimeout(scrollPollTimer); clearInterval(scrollPollTimer); scrollPollTimer = null; }
+        if (window.__CURRENT_IFRAME_TIMEOUT__) {
+            clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__);
+            window.__CURRENT_IFRAME_TIMEOUT__ = null;
+        }
+    }
+
+    function hasSplitDetailPane() {
+        return Boolean(
+            document.querySelector('#search-job-detail, [data-tlg-elem-id="c_pc_search_job_detail_card"], [data-tlg-elem-id="c_pc_search_rec_job_card"]')
+        );
+    }
+
     function loadCache(callback) {
-        chrome.storage.local.get(['liepin_scraped_data_v1', 'liepin_companies_db_v1'], (result) => {
-            if (result && result['liepin_scraped_data_v1']) {
-                scrapedData = result['liepin_scraped_data_v1'];
-                scrapedIds = new Set(scrapedData.map(d => String(d['职位ID'])));
-            } else {
-                scrapedData = [];
-                scrapedIds = new Set();
+        chrome.storage.local.get(['liepin_scraped_data_v1', 'liepin_single_details', 'liepin_companies_db_v1', 'blacklisted_companies'], (result) => {
+            const safeRes = (result && typeof result === 'object') ? result : {};
+            scrapedData = Array.isArray(safeRes['liepin_scraped_data_v1']) ? safeRes['liepin_scraped_data_v1'] : [];
+            const idSet = new Set(scrapedData.map(d => String((d && (d['职位ID'] || d.jobId)) || '')).filter(Boolean));
+            if (Array.isArray(safeRes['liepin_single_details'])) {
+                safeRes['liepin_single_details'].forEach(d => {
+                    const id = String((d && (d['职位ID'] || d.jobId)) || '');
+                    if (id) idSet.add(id);
+                });
             }
-            if (result && result['liepin_companies_db_v1']) {
-                scrapedCompanies = result['liepin_companies_db_v1'];
-                scrapedCompIds = new Set(scrapedCompanies.map(c => String(c.compId)));
-            } else {
-                scrapedCompanies = [];
-                scrapedCompIds = new Set();
+            scrapedIds = idSet;
+
+            scrapedCompanies = Array.isArray(safeRes['liepin_companies_db_v1']) ? safeRes['liepin_companies_db_v1'] : [];
+            scrapedCompIds = new Set(scrapedCompanies.map(c => String(c.compId)));
+
+            const blkSet = new Set();
+            if (Array.isArray(safeRes.blacklisted_companies)) {
+                safeRes.blacklisted_companies.forEach(c => {
+                    const name = typeof c === 'string' ? c : (c && c.companyName ? c.companyName : '');
+                    const n = normalizeCompanyNameForMatch(name);
+                    if (n) blkSet.add(n);
+                });
             }
+            blacklistedCompanies = blkSet;
+
+            if (typeof JobPilotApi !== 'undefined' && typeof JobPilotApi.fetch === 'function') {
+                JobPilotApi.fetch('/api/blacklist')
+                    .then(r => r.json())
+                    .then(data => {
+                        const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
+                        list.forEach(item => {
+                            const name = typeof item === 'string' ? item : (item?.companyName || item?.name || '');
+                            const n = normalizeCompanyNameForMatch(name);
+                            if (n) blacklistedCompanies.add(n);
+                        });
+                    })
+                    .catch(() => {});
+            }
+
             if (callback) callback();
         });
     }
@@ -718,14 +799,17 @@
     }
 
     function notifyPopupStatus(statusText) {
-        chrome.runtime.sendMessage({
-            action: 'liepin_update_status',
-            status: statusText
-        });
-        chrome.runtime.sendMessage({
-            action: 'liepin_update_count',
-            count: scrapedData.length
-        });
+        try {
+            chrome.runtime.sendMessage({
+                action: 'liepin_update_status',
+                isRunning,
+                status: statusText
+            }).catch(() => {});
+            chrome.runtime.sendMessage({
+                action: 'liepin_update_count',
+                count: scrapedData.length
+            }).catch(() => {});
+        } catch (e) {}
     }
 
     function upsertCompanies(comps) {
@@ -797,31 +881,148 @@
         saveCache(callback, row);
     }
 
+    // 拟人化点击左侧卡片
+    function simulateRealClick(element) {
+        if (!element) return;
+        let clientX = getRandomInt(150, 380);
+        let clientY = getRandomInt(200, 560);
+        try {
+            const rect = element.getBoundingClientRect();
+            if (rect && rect.width > 4 && rect.height > 4) {
+                clientX = Math.max(1, Math.round(rect.left + rect.width * (0.28 + Math.random() * 0.44)));
+                clientY = Math.max(1, Math.round(rect.top + rect.height * (0.28 + Math.random() * 0.44)));
+            }
+        } catch (e) {}
+
+        const baseInit = { view: window, bubbles: true, cancelable: true, clientX, clientY };
+        try {
+            ['pointerover', 'mouseover', 'mousemove'].forEach(type => {
+                element.dispatchEvent(new MouseEvent(type, { ...baseInit, buttons: 0 }));
+            });
+            setTimeout(() => {
+                try {
+                    ['pointerdown', 'mousedown'].forEach(type => {
+                        element.dispatchEvent(new MouseEvent(type, { ...baseInit, button: 0, buttons: 1 }));
+                    });
+                } catch (e) {}
+                setTimeout(() => {
+                    try {
+                        ['pointerup', 'mouseup', 'click'].forEach(type => {
+                            element.dispatchEvent(new MouseEvent(type, { ...baseInit, button: 0, buttons: 0 }));
+                        });
+                    } catch (e) {
+                        try { element.click(); } catch (err) {}
+                    }
+                }, getRandomInt(55, 130));
+            }, getRandomInt(18, 45));
+        } catch (e) {
+            try { element.click(); } catch (err) {}
+        }
+    }
+
+    // 模拟真人在新版右侧 #search-job-detail 面板内随机分段滚动 2~3 次
+    let detailScrollSession = null;
+    let detailScrollSeq = 0;
+
+    function cancelRightDetailScroll() {
+        if (detailScrollSession) {
+            detailScrollSession.cancelled = true;
+            detailScrollSession = null;
+        }
+    }
+
+    function findSplitDetailScrollContainer() {
+        const root = document.querySelector('#search-job-detail, [data-tlg-elem-id="c_pc_search_job_detail_card"]');
+        if (!root) return null;
+        let node = root;
+        while (node && node !== document.body) {
+            if (node.scrollHeight - node.clientHeight > 20) {
+                try {
+                    const oy = getComputedStyle(node).overflowY;
+                    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return node;
+                } catch (e) {}
+            }
+            node = node.parentElement;
+        }
+        const innerCandidates = Array.from(root.querySelectorAll('div')).filter(el => {
+            if (el.scrollHeight - el.clientHeight <= 20) return false;
+            try {
+                const oy = getComputedStyle(el).overflowY;
+                return oy === 'auto' || oy === 'scroll' || oy === 'overlay';
+            } catch (e) { return false; }
+        });
+        return innerCandidates[0] || null;
+    }
+
+    function simulateRightDetailScroll(initialDelay = getRandomInt(800, 1400)) {
+        cancelRightDetailScroll();
+        const session = { id: ++detailScrollSeq, cancelled: false };
+        detailScrollSession = session;
+
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        (async () => {
+            await sleep(initialDelay);
+            if (!isRunning || detailScrollSession !== session || session.cancelled) return;
+            const container = findSplitDetailScrollContainer();
+            if (!container) return;
+
+            const scrollCount = getRandomInt(2, 3);
+            for (let i = 0; i < scrollCount; i++) {
+                if (!isRunning || detailScrollSession !== session || session.cancelled || !container.isConnected) return;
+                const maxTop = container.scrollHeight - container.clientHeight;
+                const remaining = maxTop - container.scrollTop;
+                if (remaining <= 8) return;
+
+                const delta = (i > 0 && container.scrollTop > 120 && Math.random() < 0.15)
+                    ? -getRandomInt(80, 160)
+                    : Math.min(remaining, getRandomInt(180, 380));
+                if (typeof container.scrollBy === 'function') {
+                    container.scrollBy({ top: delta, behavior: 'smooth' });
+                } else {
+                    container.scrollTop += delta;
+                }
+                if (i < scrollCount - 1) {
+                    await sleep(getRandomInt(650, 1500));
+                }
+            }
+        })().catch(() => {});
+    }
+
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (request.action === 'liepin_start') {
-            isAutoPage = request.autoScroll;
+            isAutoPage = request.autoScroll !== false;
             if (request.openMode) {
                 openMode = request.openMode;
             }
             if (request.skipScraped !== undefined) {
                 skipScraped = request.skipScraped;
             }
-            sessionProcessedIds.clear();
             if (!isRunning) {
+                clearAllTimers();
+                currentStepToken++;
+                isWaitingForDetail = false;
+                currentWaitingJobId = null;
+                sessionQueuedCardIds.clear();
+                jobsScrapedSinceRest = 0;
+                nextRestLimit = getRandomInt(7, 11);
+                sessionDetailCount = 0;
+                nextDeepCooldownLimit = getRandomInt(25, 35);
+                consecutiveErrors = 0;
                 loadCache(() => {
                     startScraping();
                 });
             }
         } else if (request.action === 'liepin_stop') {
             isRunning = false;
+            isWaitingForDetail = false;
+            currentWaitingJobId = null;
+            currentStepToken++;
+            clearAllTimers();
+            cancelRightDetailScroll();
             if (activeIframe) {
                 activeIframe.src = 'about:blank';
                 activeIframe.remove();
                 activeIframe = null;
-            }
-            if (window.__CURRENT_IFRAME_TIMEOUT__) {
-                clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__);
-                window.__CURRENT_IFRAME_TIMEOUT__ = null;
             }
             notifyPopupStatus('已暂停');
         } else if (request.action === 'liepin_clear') {
@@ -835,69 +1036,148 @@
         } else if (request.action === 'liepin_get_status') {
             sendResponse({ isRunning, status: isRunning ? '正在运行...' : '闲置' });
         } else if (request.action === 'LIEPIN_DATA_RETURNED' && request.data) {
-            window.postMessage(request.data, '*');
+            handleSearchPayload(request.data);
         }
     });
 
-    window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === 'LIEPIN_LIST_DATA') {
-            const newList = event.data.data || [];
-            let added = 0;
-            for (let j of newList) {
-                if (!sessionProcessedIds.has(j.job?.jobId)) {
+    function extractQueueJobId(j) {
+        if (!j || !j.job) return '';
+        if (j.job.jobId != null) return String(j.job.jobId);
+        if (j.job.link) {
+            const m = String(j.job.link).match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
+            if (m && m[1]) return m[1];
+        }
+        return '';
+    }
+
+    function enqueueSearchList(newList) {
+        if (!Array.isArray(newList) || newList.length === 0) return 0;
+        let added = 0;
+        for (const j of newList) {
+            const jid = extractQueueJobId(j);
+            if (jid) {
+                interceptedListMap.set(jid, j);
+                if (!sessionProcessedIds.has(jid)) {
                     globalJobQueue.push(j);
-                    sessionProcessedIds.add(j.job?.jobId);
+                    sessionProcessedIds.add(jid);
                     added++;
                 }
             }
-            console.log(`📥 [搜索隔离层] 接收到猎聘列表数据: ${newList.length} 条，新增入队 ${added} 条，当前队列总计 ${globalJobQueue.length} 条`);
-        } else if (event.data && event.data.type === 'LIEPIN_DETAIL_DATA') {
-            handleDetailData(event.data.jobId, event.data.detailJson, event.data.hotCompanies);
-        } else if (event.data && event.data.type === 'LIEPIN_DETAIL_DATA_ERROR') {
-            handleDetailDataError(event.data.jobId, event.data.error);
+        }
+        return added;
+    }
+
+    function handleSearchPayload(data) {
+        if (!data || !data.type) return;
+
+        if (data.type === 'LIEPIN_LIST_DATA') {
+            if (data.hasNextPage !== undefined) {
+                lastHasNextPage = data.hasNextPage;
+            }
+            const newList = data.data || [];
+            const added = enqueueSearchList(newList);
+            console.log(`📥 [搜索隔离层] 接收到猎聘列表数据: ${newList.length} 条，新增入队 ${added} 条，缓存总计 ${interceptedListMap.size} 条`);
+        } else if (data.type === 'LIEPIN_SEARCH_API_CACHE_RETURNED') {
+            if (data.hasNextPage !== undefined && data.hasNextPage !== null) {
+                lastHasNextPage = data.hasNextPage;
+            }
+            const added = enqueueSearchList(data.listData || []);
+            if (Array.isArray(data.detailCards)) {
+                data.detailCards.forEach(dc => {
+                    if (dc && dc.jobId != null) {
+                        interceptedDetailCards.set(String(dc.jobId), dc);
+                    }
+                });
+            }
+            if (added > 0 || (data.detailCards && data.detailCards.length > 0)) {
+                console.log(`📥 [搜索隔离层] 从缓存补回首屏列表 ${added} 条、详情卡 ${data.detailCards ? data.detailCards.length : 0} 条`);
+            }
+        } else if (data.type === 'LIEPIN_SEARCH_DETAIL_CARD') {
+            const jobId = data.jobId != null ? String(data.jobId) : '';
+            if (jobId && data.data) {
+                interceptedDetailCards.set(jobId, data.data);
+                if (isRunning && isWaitingForDetail && currentWaitingJobId === jobId) {
+                    onSplitDetailCaptured(jobId, data.data);
+                }
+            }
+        } else if (data.type === 'LIEPIN_DETAIL_DATA') {
+            handleDetailData(data.jobId, data.detailJson, data.hotCompanies);
+        } else if (data.type === 'LIEPIN_DETAIL_DATA_ERROR') {
+            handleDetailDataError(data.jobId, data.error);
+        }
+    }
+
+    window.addEventListener(SEARCH_BRIDGE_EVENT, (event) => {
+        try {
+            const data = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
+            handleSearchPayload(data);
+        } catch (e) {}
+    });
+
+    window.addEventListener('message', (event) => {
+        if (event.data && event.data.type) {
+            handleSearchPayload(event.data);
         }
     });
 
+    function requestSearchApiCache() {
+        try {
+            window.dispatchEvent(new CustomEvent(SEARCH_BRIDGE_EVENT, {
+                detail: JSON.stringify({ type: 'LIEPIN_SEARCH_REQUEST_API_CACHE' })
+            }));
+        } catch (e) {}
+    }
+    requestSearchApiCache();
+
+    function extractCardJobId(c) {
+        if (!c) return null;
+        const a = c.querySelector('a[href*="/job/"], a[href*="/a/"]');
+        if (a) {
+            const match = a.href.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
+            if (match) return match[1];
+        }
+        if (c.tagName && c.tagName.toLowerCase() === 'a') {
+            const match = c.href.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
+            if (match) return match[1];
+        }
+        const scmHolder = (c.hasAttribute && c.hasAttribute('data-tlg-scm')) ? c : c.querySelector('[data-tlg-scm]');
+        if (scmHolder) {
+            const scm = scmHolder.getAttribute('data-tlg-scm') || '';
+            const m = scm.match(/cid=\d+_([a-zA-Z0-9_]+)/);
+            if (m) return m[1];
+        }
+        const extHolder = (c.hasAttribute && c.hasAttribute('data-tlg-ext')) ? c : c.querySelector('[data-tlg-ext]');
+        if (extHolder) {
+            try {
+                const rawExt = extHolder.getAttribute('data-tlg-ext') || '';
+                const decodedExt = rawExt.includes('%7B') ? decodeURIComponent(rawExt) : rawExt;
+                const ext = JSON.parse(decodedExt || '{}');
+                if (ext.jobId != null) return String(ext.jobId);
+            } catch (e) {}
+        }
+        return null;
+    }
+
     function startScraping() {
-        const cards = Array.from(document.querySelectorAll('[data-tlg-elem-id="c_pc_search_job_listcard"], .job-list-item, [class*="job-card-pc-container"]'));
+        if (interceptedListMap.size === 0) {
+            requestSearchApiCache();
+        }
+
+        const cards = Array.from(document.querySelectorAll('.job-list-item, [data-tlg-elem-id="c_pc_search_rec_job_card"], [data-tlg-elem-id="c_pc_search_job_listcard"], .job-card-pc-container, .jobCardPcContainer'));
+        const seenInScan = new Set();
         domCardQueue = [];
         let missingJsonCount = 0;
 
         for (let c of cards) {
-            // 过滤掉页面上隐藏的无效/下线职位卡片 (display: none)
             if (c.offsetWidth === 0 && c.offsetHeight === 0) {
-                console.log('⚠️ [过滤隐藏卡片] 发现并跳过一个页面上被隐藏的职位卡片');
                 continue;
             }
-
-            let jobId = null;
-            const a = c.querySelector('a[href*="/job/"], a[href*="/a/"]');
-            if (a) {
-                const match = a.href.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
-                if (match) jobId = match[1];
-            }
-            if (!jobId && c.tagName.toLowerCase() === 'a') {
-                const match = c.href.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
-                if (match) jobId = match[1];
-            }
-            if (!jobId) {
-                const scm = c.getAttribute('data-tlg-scm');
-                if (scm && scm.includes('cid=1_')) {
-                    const m = scm.match(/cid=1_([a-zA-Z0-9_]+)/);
-                    if (m) jobId = m[1];
-                }
-            }
-            
-            if (jobId && !domCardQueue.find(x => x.jobId === jobId)) {
-                const jsonItem = globalJobQueue.find(j => {
-                    let jsonJobId = j.job?.jobId;
-                    if (j.job?.link) {
-                        const m = j.job.link.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
-                        if (m) jsonJobId = m[1];
-                    }
-                    return String(jsonJobId) === String(jobId);
-                });
-                domCardQueue.push({ card: c, jobId: jobId, jsonItem: jsonItem });
+            const jobId = extractCardJobId(c);
+            if (jobId && !seenInScan.has(String(jobId))) {
+                seenInScan.add(String(jobId));
+                sessionQueuedCardIds.add(String(jobId));
+                const jsonItem = interceptedListMap.get(String(jobId)) || globalJobQueue.find(j => extractQueueJobId(j) === String(jobId));
+                domCardQueue.push({ card: c, jobId: String(jobId), jsonItem: jsonItem });
                 if (!jsonItem) {
                     missingJsonCount++;
                 }
@@ -906,24 +1186,17 @@
 
         if (domCardQueue.length === 0) {
             if (globalJobQueue.length > 0) {
-                 console.warn('[回退机制] 未在页面上找到职位卡片，回退到按 JSON 队列执行。');
-                 domCardQueue = globalJobQueue.map(item => {
-                     let fallbackId = item.job?.jobId;
-                     if (item.job?.link) {
-                         const m = item.job.link.match(/\/(?:job|a)\/([a-zA-Z0-9_]+)\.shtml/);
-                         if (m) fallbackId = m[1];
-                     }
-                     return {
-                         jobId: String(fallbackId),
-                         card: null,
-                         jsonItem: item
-                     };
-                 });
+                console.warn('[回退机制] 未在页面上找到职位卡片，回退到按 JSON 队列执行。');
+                domCardQueue = globalJobQueue.map(item => ({
+                    jobId: extractQueueJobId(item),
+                    card: null,
+                    jsonItem: item
+                })).filter(x => x.jobId);
             } else {
-                 alert('未发现猎聘职位数据！请先进行职位搜索或刷新页面。');
-                 isRunning = false;
-                 notifyPopupStatus('出错: 无数据');
-                 return;
+                alert('未发现猎聘职位数据！请先进行职位搜索或刷新页面。');
+                isRunning = false;
+                notifyPopupStatus('出错: 无数据');
+                return;
             }
         }
 
@@ -934,21 +1207,118 @@
         processNext();
     }
 
+    // 新版右侧详情卡数据整合（兼容 API 拦截与 #search-job-detail DOM 兜底）
+    function buildSplitDetailRow(jobId, jsonItem, detailCard) {
+        const base = jsonItem || {};
+        const job = base.job || {};
+        const comp = base.comp || {};
+        const rec = base.recruiter || {};
+        const dc = detailCard || {};
+        const ecomp = dc.ecompDto || {};
+        const hunter = dc.hunterDto || {};
+
+        const isHeadhunter = String(dc.jobKind || job.jobKind) === '1';
+        const compDisplay = cleanStr(comp.compName || ecomp.compName);
+        const compFull = cleanStr(hunter.hunterCompany || comp.fullCompanyName || compDisplay);
+        const detailUrl = job.link ? job.link.split('?')[0] : `https://www.liepin.com/${isHeadhunter ? 'a' : 'job'}/${jobId}.shtml`;
+
+        const dutyText = cleanMultiLineStr(dc.jobDuty || '');
+        const reqText = cleanMultiLineStr(dc.jobRequires || '');
+        const fullDesc = [dutyText, reqText].filter(Boolean).join('\n\n');
+
+        return {
+            ...base,
+            '平台': 'liepin',
+            '职位ID': String(jobId),
+            '职位名称': cleanStr(dc.jobTitle || job.title),
+            '薪资待遇': cleanStr(dc.salaryName || job.salary),
+            '工作地点': cleanStr(dc.workArea || job.dq || job.dqCityName),
+            '工作经验': cleanStr(dc.requireWorkYears || job.requireWorkYears),
+            '学历要求': cleanStr(dc.requireEduLevel || job.requireEduLevel),
+            '招聘人数': cleanStr(dc.recruitCntShow),
+            '职位描述': fullDesc,
+            '招聘状态': dc.expired ? '已下线' : '招聘中',
+            '公司名称': compDisplay,
+            '公司全称': compFull,
+            '公司行业': cleanStr(ecomp.compIndustry || comp.compIndustry),
+            '公司规模': cleanStr(ecomp.compScale || comp.compScale),
+            '融资阶段': cleanStr(comp.compStage),
+            '岗位类型_外包猎头': isHeadhunter ? '猎头/代招' : '企业直招',
+            'HR姓名': cleanStr(hunter.hunterName || rec.recruiterName),
+            'HR职位': cleanStr(hunter.hunterTitle || rec.recruiterTitle),
+            'HR活跃度': formatActiveTime(dc.imOnlineTime || rec.imShowText || (dc.imOnline || rec.imStatus ? '在线' : '')),
+            '刷新时间': cleanStr(dc.refreshTime || dc.updateTimeShow || job.refreshTime),
+            '职位链接': detailUrl,
+            searchDetailCard: dc,
+            jobDetailJson: {
+                title: cleanStr(dc.jobTitle || job.title),
+                description: fullDesc,
+                hiringOrganization: {
+                    name: compFull || compDisplay
+                }
+            }
+        };
+    }
+
+    function extractSplitDetailFromDOM(expectedJobId) {
+        const panel = document.querySelector('#search-job-detail, [data-tlg-elem-id="c_pc_search_job_detail_card"]');
+        if (!panel) return null;
+        const domJobId = panel.getAttribute('data-job-id');
+        if (expectedJobId && domJobId && String(domJobId) !== String(expectedJobId)) {
+            return null;
+        }
+        const title = cleanStr(panel.querySelector('h2')?.textContent);
+        const descText = cleanMultiLineStr(panel.innerText || '');
+        if (!title && !descText) return null;
+
+        return {
+            jobId: expectedJobId,
+            jobTitle: title,
+            jobDuty: descText
+        };
+    }
+
+    function onSplitDetailCaptured(jobId, detailCard) {
+        if (!isRunning || !isWaitingForDetail) return;
+        if (currentWaitingJobId && String(jobId) !== String(currentWaitingJobId)) return;
+
+        isWaitingForDetail = false;
+        currentWaitingJobId = null;
+        currentStepToken++;
+        clearAllTimers();
+        consecutiveErrors = 0;
+
+        const currentJobData = domCardQueue[currentCardIndex - 1] || {};
+        const jsonItem = currentJobData.jsonItem || interceptedListMap.get(String(jobId)) || {};
+        const targetCard = currentJobData.card;
+
+        const row = buildSplitDetailRow(jobId, jsonItem, detailCard);
+
+        if (targetCard) {
+            targetCard.style.boxShadow = '0 0 20px rgba(0, 255, 0, 0.8)';
+            targetCard.style.border = '2px solid green';
+        }
+
+        upsertData(jobId, row, () => {
+            console.log(`✅ [猎聘搜索页已抓取] ${row['职位名称'] || jobId} | ${row['薪资待遇'] || ''}`);
+            scheduleNextJob();
+        });
+    }
+
     function processNext() {
         if (!isRunning) return;
+        clearAllTimers();
+        cancelRightDetailScroll();
 
         if (performance && performance.memory) {
             const memoryLimit = performance.memory.jsHeapSizeLimit;
             const memoryUsed = performance.memory.usedJSHeapSize;
             const usageRatio = memoryUsed / memoryLimit;
-            console.log(`[内存监控] 已用: ${(memoryUsed / 1048576).toFixed(1)}MB / 上限: ${(memoryLimit / 1048576).toFixed(1)}MB (${(usageRatio * 100).toFixed(1)}%)`);
-
             if (usageRatio > 0.85) {
-                console.log(`⚠️ 浏览器内存占用过高，即将崩溃！(${usageRatio * 100}%)。正在保存进度并自动刷新页面...`);
+                console.log(`⚠️ 浏览器内存占用过高 (${(usageRatio * 100).toFixed(1)}%)，正在保存进度并自动刷新页面...`);
                 isRunning = false;
                 notifyPopupStatus('内存极高，自动刷新重载...');
-                if (activeIframe) { activeIframe.src = "about:blank"; activeIframe.remove(); activeIframe = null; }
-
+                if (activeIframe) { activeIframe.src = 'about:blank'; activeIframe.remove(); activeIframe = null; }
                 chrome.storage.local.set({ 'liepin_auto_resume_v1': { autoScroll: isAutoPage } }, () => {
                     location.reload();
                 });
@@ -956,11 +1326,17 @@
             }
         }
 
+        const splitMode = hasSplitDetailPane();
+
         if (currentCardIndex >= domCardQueue.length) {
-            if (activeIframe) { activeIframe.src = "about:blank"; activeIframe.remove(); activeIframe = null; }
+            if (activeIframe) { activeIframe.src = 'about:blank'; activeIframe.remove(); activeIframe = null; }
             if (isAutoPage) {
-                globalJobQueue = []; 
-                goToNextPage();
+                if (splitMode) {
+                    goToNextPageSplit();
+                } else {
+                    globalJobQueue = [];
+                    goToNextPage();
+                }
             } else {
                 alert('🎉 当前页面职位抓取完毕！');
                 isRunning = false;
@@ -972,36 +1348,56 @@
         const currentJobData = domCardQueue[currentCardIndex];
         currentCardIndex++;
 
-        const jobId = currentJobData.jobId;
+        const jobId = String(currentJobData.jobId);
         const targetCard = currentJobData.card;
-        const jsonItem = currentJobData.jsonItem;
+        let jsonItem = currentJobData.jsonItem || interceptedListMap.get(jobId);
 
+        // 分栏模式下即使列表 JSON 缺失（如插件刚重载未拦到首屏），也从卡片 DOM 构造基础信息并照常点击抓取，绝不跳卡
         if (!jsonItem) {
-            console.log(`⚠️ [跳过] 职位卡片 ${jobId} 未在拦截的JSON队列中找到匹配数据，跳过。`);
-            if (targetCard) {
-                targetCard.style.boxShadow = '0 0 20px rgba(128, 128, 128, 0.8)';
-                targetCard.style.border = '2px solid gray';
+            if (splitMode && targetCard) {
+                const domTitle = cleanStr(targetCard.querySelector('.search-job-card-name-text, .ellipsis-1[title]')?.textContent);
+                const domSalary = cleanStr(targetCard.querySelector('.search-job-card-salary')?.textContent);
+                const domComp = cleanStr(targetCard.querySelector('.search-job-card-comp-name')?.textContent);
+                const domLoc = cleanStr(targetCard.querySelector('.search-job-card-location')?.textContent);
+                jsonItem = {
+                    job: { jobId, title: domTitle, salary: domSalary, dq: domLoc },
+                    comp: { compName: domComp, fullCompanyName: domComp },
+                    recruiter: {}
+                };
+            } else {
+                console.log(`⚠️ [跳过] 职位卡片 ${jobId} 未在拦截的JSON队列中找到匹配数据，跳过。`);
+                if (targetCard) {
+                    targetCard.style.boxShadow = '0 0 20px rgba(128, 128, 128, 0.8)';
+                    targetCard.style.border = '2px solid gray';
+                }
+                notifyPopupStatus(`跳过无数据卡片 ${currentCardIndex}/${domCardQueue.length}`);
+                scheduleNextJob(true);
+                return;
             }
-            notifyPopupStatus(`跳过无数据卡片 ${currentCardIndex}/${domCardQueue.length}`);
+        }
+
+        const job = jsonItem.job || {};
+        const comp = jsonItem.comp || {};
+
+        if (isCompanyBlacklisted(comp.fullCompanyName) || isCompanyBlacklisted(comp.compName)) {
+            console.log(`[猎聘搜索页] 🚫 跳过黑名单企业职位: 【${comp.fullCompanyName || comp.compName}】${job.title}`);
+            if (targetCard) {
+                targetCard.style.boxShadow = '0 0 0 2px #9ca3af';
+                targetCard.style.opacity = '0.6';
+            }
+            notifyPopupStatus(`跳过黑名单 ${currentCardIndex}/${domCardQueue.length}`);
             scheduleNextJob(true);
             return;
         }
 
-        const job = jsonItem.job || {};
-
-        if (skipScraped && scrapedIds.has(String(job.jobId))) {
-            console.log(`[查重跳过] 职位 ${job.jobId} 已经存在本地缓存中。`);
+        if (skipScraped && scrapedIds.has(jobId)) {
+            console.log(`[查重跳过] 职位 ${jobId} 已经存在本地缓存中。`);
             notifyPopupStatus(`跳过已存在职位 ${currentCardIndex}/${domCardQueue.length}`);
             scheduleNextJob(true);
             return;
         }
-        notifyPopupStatus(`正在抓取 ${currentCardIndex}/${domCardQueue.length}`);
 
-        const row = {
-            ...jsonItem,
-            '平台': 'Liepin',
-            '职位ID': job.jobId
-        };
+        notifyPopupStatus(`正在抓取 ${currentCardIndex}/${domCardQueue.length}: ${cleanStr(job.title) || jobId}`);
 
         if (targetCard) {
             window.__CURRENT_TARGET_CARD__ = targetCard;
@@ -1012,30 +1408,71 @@
             targetCard.style.transform = 'scale(1.02)';
         }
 
-        const detailUrl = job.link ? job.link.split('?')[0] : `https://www.liepin.com/job/${job.jobId}.shtml`;
+        // === 新版分栏搜索页：点击左侧卡片 -> 拦截 search-job-detail-card ===
+        if (splitMode && targetCard) {
+            const stepToken = ++currentStepToken;
+            isWaitingForDetail = true;
+            currentWaitingJobId = jobId;
 
-        /* 
-        // 禁用猎聘的新标签页模式：
-        // 猎聘网使用了基于 visibilityState 的防爬与懒加载机制。当通过打开新标签页（在后台未激活）的方式访问详情页时，
-        // 猎聘的 JavaScript 会挂起，拒绝渲染职位描述 DOM 节点。导致我们的提取脚本会空等 15-25 秒最终报错失败。
-        // 仅有 iframe 模式由于是嵌在当前活动页面的前台中，可以避开此懒加载限制，因此强制使用 iframe。
-        if (openMode === 'new_tab') {
-            chrome.runtime.sendMessage({ action: 'LIEPIN_OPEN_TAB', url: detailUrl });
-            if (activeIframe) { activeIframe.src = 'about:blank'; activeIframe.remove(); activeIframe = null; }
-        } else {
-        */
-            if (activeIframe) { activeIframe.src = 'about:blank'; activeIframe.remove(); }
-            activeIframe = document.createElement('iframe');
-            activeIframe.style.cssText = 'position: fixed; right: 20px; bottom: 20px; width: 600px; height: 500px; z-index: 99999999; border: 3px solid #ff9800; background: white; box-shadow: 0 0 15px rgba(0,0,0,0.3); border-radius: 8px;';
-            activeIframe.src = detailUrl;
-            document.body.appendChild(activeIframe);
-        // }
+            nextStepTimer = setTimeout(() => {
+                if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
+
+                const detailPanel = document.querySelector('#search-job-detail');
+                const isAlreadyShown = detailPanel && String(detailPanel.getAttribute('data-job-id')) === jobId;
+                const cachedDetail = interceptedDetailCards.get(jobId);
+                if (isAlreadyShown && cachedDetail) {
+                    simulateRightDetailScroll(400);
+                    onSplitDetailCaptured(jobId, cachedDetail);
+                    return;
+                }
+
+                const clickTarget = targetCard.querySelector('.search-job-card, .job-card-pc-container') || targetCard;
+                simulateRealClick(clickTarget);
+                simulateRightDetailScroll(getRandomInt(1000, 1650));
+
+                waitTimer = setTimeout(() => {
+                    if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
+
+                    const lateApi = interceptedDetailCards.get(jobId);
+                    if (lateApi) {
+                        onSplitDetailCaptured(jobId, lateApi);
+                        return;
+                    }
+                    const domFallback = extractSplitDetailFromDOM(jobId);
+                    if (domFallback) {
+                        onSplitDetailCaptured(jobId, domFallback);
+                    } else {
+                        onSplitDetailCaptured(jobId, {});
+                    }
+                }, getRandomInt(3800, 5000));
+            }, getRandomInt(750, 1150));
+            return;
+        }
+
+        // === 旧版搜索页兜底：iframe 加载详情页 ===
+        const row = {
+            ...jsonItem,
+            '平台': 'liepin',
+            '职位ID': jobId,
+            '职位名称': cleanStr(job.title),
+            '薪资待遇': cleanStr(job.salary),
+            '公司名称': cleanStr(comp.compName),
+            '公司全称': cleanStr(comp.fullCompanyName || comp.compName)
+        };
+        const detailUrl = job.link ? job.link.split('?')[0] : `https://www.liepin.com/job/${jobId}.shtml`;
+
+        if (activeIframe) { activeIframe.src = 'about:blank'; activeIframe.remove(); }
+        activeIframe = document.createElement('iframe');
+        activeIframe.style.cssText = 'position: fixed; right: 20px; bottom: 20px; width: 600px; height: 500px; z-index: 99999999; border: 3px solid #ff9800; background: white; box-shadow: 0 0 15px rgba(0,0,0,0.3); border-radius: 8px;';
+        activeIframe.src = detailUrl;
+        document.body.appendChild(activeIframe);
 
         window.__CURRENT_PROCESSING_ROW__ = row;
-
+        const legacyToken = ++currentStepToken;
         window.__CURRENT_IFRAME_TIMEOUT__ = setTimeout(() => {
-            console.warn(`[超时报警] 职位 ${job.jobId} 提取失败，可能已停止招聘或触发反爬。`);
-            handleDetailDataError(job.jobId);
+            if (!isRunning || legacyToken !== currentStepToken) return;
+            console.warn(`[超时报警] 职位 ${jobId} 提取失败，可能已停止招聘或触发反爬。`);
+            handleDetailDataError(jobId);
         }, 25000);
     }
 
@@ -1081,39 +1518,42 @@
         }
 
         upsertData(row['职位ID'], row, () => {
-            console.log(`✅ [猎聘已抓取] ${row['职位名称']} (含深层描述)`);
+            console.log(`✅ [猎聘已抓取] ${row['职位名称'] || row['职位ID']} (含深层描述)`);
             scheduleNextJob();
         });
     }
 
     function handleDetailDataError(jobId, errorReason) {
         if (!isRunning) return;
+        if (window.__CURRENT_IFRAME_TIMEOUT__) {
+            clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__);
+            window.__CURRENT_IFRAME_TIMEOUT__ = null;
+        }
 
         if (errorReason === "BLOCKED_BY_CAPTCHA") {
             console.error(`🚨 [安全拦截] 职位 ${jobId} 触发了短信验证码安全拦截！`);
-            alert("⚠️ 触发了猎聘的安全拦截（需要短信验证）！\n\n扩展程序已自动停止抓取以保护账号。请在当前页面或者新标签页中手动完成验证后，再重新开始抓取。");
             isRunning = false;
+            currentStepToken++;
+            clearAllTimers();
             if (activeIframe) { activeIframe.src = "about:blank"; activeIframe.remove(); activeIframe = null; }
-            if (window.__CURRENT_IFRAME_TIMEOUT__) {
-                clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__);
-                window.__CURRENT_IFRAME_TIMEOUT__ = null;
-            }
             if (window.__CURRENT_TARGET_CARD__) {
                 window.__CURRENT_TARGET_CARD__.style.boxShadow = '0 0 20px rgba(255, 0, 0, 0.8)';
                 window.__CURRENT_TARGET_CARD__.style.border = '2px solid red';
             }
             notifyPopupStatus('被安全拦截');
+            alert("⚠️ 触发了猎聘的安全拦截（需要短信验证）！\n\n扩展程序已自动停止抓取以保护账号。请在当前页面或者新标签页中手动完成验证后，再重新开始抓取。");
             return;
         }
 
         if (errorReason === "OFFLINE") {
+            consecutiveErrors = 0;
             console.warn(`⚠️ [猎聘跳过] 职位 ${jobId} 已暂停招聘或下线，直接跳过。`);
             if (activeIframe) { activeIframe.src = "about:blank"; activeIframe.remove(); activeIframe = null; }
-            if (window.__CURRENT_IFRAME_TIMEOUT__) { clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__); window.__CURRENT_IFRAME_TIMEOUT__ = null; }
-            
+
             const row = window.__CURRENT_PROCESSING_ROW__ || {};
             row.jobDetailJson = { description: "该职位已暂停招聘或下线" };
             row['职位描述'] = "该职位已暂停招聘或下线";
+            row['招聘状态'] = "已下线";
 
             if (window.__CURRENT_TARGET_CARD__) {
                 window.__CURRENT_TARGET_CARD__.style.boxShadow = '0 0 20px rgba(128, 128, 128, 0.8)';
@@ -1126,11 +1566,8 @@
             return;
         }
 
-        if (window.__CURRENT_IFRAME_TIMEOUT__) {
-            clearTimeout(window.__CURRENT_IFRAME_TIMEOUT__);
-            window.__CURRENT_IFRAME_TIMEOUT__ = null;
-        }
-        console.warn(`[DOM提取失败] 职位 ${jobId} 提取失败，原因: ${errorReason || '超时没找到描述节点'}。`);
+        consecutiveErrors++;
+        console.warn(`[DOM提取失败] 职位 ${jobId} 提取失败 (${consecutiveErrors}/3)，原因: ${errorReason || '超时没找到描述节点'}。`);
 
         if (activeIframe) {
             activeIframe.src = 'about:blank';
@@ -1138,42 +1575,200 @@
             activeIframe = null;
         }
 
-        // 停止抓取逻辑
-        alert(`⚠️ 提取超时或遇到异常（职位 ${jobId}）。\n为了防止账号被封禁，扩展程序已自动停止抓取！请检查页面状态或手动重启。`);
-        isRunning = false;
-        
         if (window.__CURRENT_TARGET_CARD__) {
             window.__CURRENT_TARGET_CARD__.style.boxShadow = '0 0 20px rgba(128, 128, 128, 0.8)';
             window.__CURRENT_TARGET_CARD__.style.border = '2px solid gray';
         }
 
-        notifyPopupStatus('已暂停(提取异常)');
-        return;
+        if (consecutiveErrors >= 3) {
+            isRunning = false;
+            currentStepToken++;
+            clearAllTimers();
+            notifyPopupStatus('已暂停(连续提取异常)');
+            alert(`⚠️ 连续 ${consecutiveErrors} 个职位提取超时或异常（最新：${jobId}）。\n为了防止账号被封禁，扩展程序已自动停止抓取！请检查页面状态或手动重启。`);
+            return;
+        }
+
+        notifyPopupStatus(`跳过异常职位 ${jobId}，继续下一个...`);
+        scheduleNextJob();
     }
 
     function scheduleNextJob(isFast = false) {
         if (!isRunning) return;
+        const token = ++currentStepToken;
 
         if (isFast) {
-            setTimeout(processNext, 100);
+            nextStepTimer = setTimeout(() => {
+                if (isRunning && token === currentStepToken) processNext();
+            }, 100);
             return;
         }
 
         jobsScrapedSinceRest++;
+        sessionDetailCount++;
 
-        let delay = getRandomInt(1000, 2000);
-        if (jobsScrapedSinceRest >= 10 && Math.random() < 0.3) {
-            delay += getRandomInt(3000, 5000);
+        if (sessionDetailCount >= nextDeepCooldownLimit) {
+            sessionDetailCount = 0;
+            nextDeepCooldownLimit = getRandomInt(25, 35);
             jobsScrapedSinceRest = 0;
-            notifyPopupStatus(`防风控休眠 (${(delay / 1000).toFixed(1)}s)`);
-        } else {
-            notifyPopupStatus(`模拟阅读 (${(delay / 1000).toFixed(1)}s)`);
+            nextRestLimit = getRandomInt(7, 11);
+
+            let remainingSec = getRandomInt(120, 180);
+            notifyPopupStatus(`🧊 深度冷却中 (${remainingSec}s)...`);
+            restCountdownTimer = setInterval(() => {
+                remainingSec--;
+                if (remainingSec > 0 && isRunning && token === currentStepToken) {
+                    notifyPopupStatus(`🧊 深度冷却中 (${remainingSec}s)...`);
+                } else if (restCountdownTimer) {
+                    clearInterval(restCountdownTimer);
+                    restCountdownTimer = null;
+                }
+            }, 1000);
+
+            nextStepTimer = setTimeout(() => {
+                if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+                if (isRunning && token === currentStepToken) processNext();
+            }, remainingSec * 1000);
+            return;
         }
 
-        setTimeout(processNext, delay);
+        if (jobsScrapedSinceRest >= nextRestLimit) {
+            jobsScrapedSinceRest = 0;
+            nextRestLimit = getRandomInt(7, 11);
+            let remainingSec = getRandomInt(18, 32);
+            notifyPopupStatus(`☕ 防风控休眠 (${remainingSec}s)...`);
+            restCountdownTimer = setInterval(() => {
+                remainingSec--;
+                if (remainingSec > 0 && isRunning && token === currentStepToken) {
+                    notifyPopupStatus(`☕ 防风控休眠 (${remainingSec}s)...`);
+                } else if (restCountdownTimer) {
+                    clearInterval(restCountdownTimer);
+                    restCountdownTimer = null;
+                }
+            }, 1000);
+
+            nextStepTimer = setTimeout(() => {
+                if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+                if (isRunning && token === currentStepToken) processNext();
+            }, remainingSec * 1000);
+            return;
+        }
+
+        let delay = getRandomInt(3200, 6200);
+        if (Math.random() < 0.2) {
+            delay += getRandomInt(1800, 3500);
+        }
+        notifyPopupStatus(`模拟阅读 (${(delay / 1000).toFixed(1)}s)`);
+        nextStepTimer = setTimeout(() => {
+            if (isRunning && token === currentStepToken) processNext();
+        }, delay);
+    }
+
+    // 新版分栏搜索页：左侧列表瀑布流无限滚动加载
+    function findSplitListScrollContainer() {
+        const listEl = document.querySelector('#lp-search-job-list');
+        if (!listEl) return null;
+        let node = listEl;
+        while (node && node !== document.body) {
+            if (node.scrollHeight - node.clientHeight > 20) {
+                try {
+                    const oy = getComputedStyle(node).overflowY;
+                    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return node;
+                } catch (e) {}
+            }
+            node = node.parentElement;
+        }
+        return null;
+    }
+
+    function goToNextPageSplit() {
+        clearAllTimers();
+        cancelRightDetailScroll();
+        const token = ++currentStepToken;
+        notifyPopupStatus('正在拟人滚动加载更多职位...');
+
+        const cardSel = '.job-list-item, [data-tlg-elem-id="c_pc_search_rec_job_card"], .search-job-card';
+        domCardQueue.forEach(x => {
+            if (x && x.jobId) sessionQueuedCardIds.add(String(x.jobId));
+        });
+        let tries = 0;
+
+        const stepScroll = () => {
+            if (!isRunning || token !== currentStepToken) return;
+            tries++;
+
+            const scrollBox = findSplitListScrollContainer();
+            const delta = getRandomInt(450, 900);
+            if (scrollBox) {
+                if (typeof scrollBox.scrollBy === 'function') {
+                    scrollBox.scrollBy({ top: delta, behavior: 'smooth' });
+                } else {
+                    scrollBox.scrollTop += delta;
+                }
+            } else {
+                window.scrollBy({ top: delta, behavior: 'smooth' });
+            }
+
+            const sentinel = document.querySelector('.job-list-sentinel');
+            if (sentinel && tries % 4 === 0) {
+                try { sentinel.scrollIntoView({ behavior: 'smooth', block: 'end' }); } catch (e) {}
+            }
+
+            const cardsNow = Array.from(document.querySelectorAll(cardSel));
+            let hasNewCard = false;
+            for (const c of cardsNow) {
+                if (c.offsetWidth === 0 && c.offsetHeight === 0) continue;
+                const jid = extractCardJobId(c);
+                if (jid && !sessionQueuedCardIds.has(String(jid))) {
+                    hasNewCard = true;
+                    break;
+                }
+            }
+
+            if (hasNewCard) {
+                const waitMs = getRandomInt(1400, 2300);
+                notifyPopupStatus(`发现新职位，${(waitMs / 1000).toFixed(1)}s 后继续抓取...`);
+                nextStepTimer = setTimeout(() => {
+                    if (!isRunning || token !== currentStepToken) return;
+                    const newQueue = [];
+                    const seen = new Set();
+                    for (const c of Array.from(document.querySelectorAll(cardSel))) {
+                        if (c.offsetWidth === 0 && c.offsetHeight === 0) continue;
+                        const jid = extractCardJobId(c);
+                        if (jid && !sessionQueuedCardIds.has(String(jid)) && !seen.has(String(jid))) {
+                            seen.add(String(jid));
+                            sessionQueuedCardIds.add(String(jid));
+                            const jsonItem = interceptedListMap.get(String(jid)) || globalJobQueue.find(j => extractQueueJobId(j) === String(jid));
+                            newQueue.push({ card: c, jobId: String(jid), jsonItem });
+                        }
+                    }
+                    if (newQueue.length > 0) {
+                        domCardQueue = newQueue;
+                        currentCardIndex = 0;
+                        processNext();
+                    } else {
+                        goToNextPageSplit();
+                    }
+                }, waitMs);
+                return;
+            }
+
+            if (tries >= 12 && (lastHasNextPage === false || tries >= 16)) {
+                alert(`🎉 猎聘搜索结果已全部抓取完毕！共缓存 ${scrapedData.length} 条数据。`);
+                isRunning = false;
+                notifyPopupStatus('全部完毕');
+                return;
+            }
+
+            scrollPollTimer = setTimeout(stepScroll, getRandomInt(1000, 1750));
+        };
+
+        scrollPollTimer = setTimeout(stepScroll, getRandomInt(600, 1100));
     }
 
     function goToNextPage() {
+        clearAllTimers();
+        const token = ++currentStepToken;
         const nextBtn = document.querySelector('li[title="下一页"]') || document.querySelector('.ant-pagination-next');
         if (nextBtn && !nextBtn.className.includes('ant-pagination-disabled') && nextBtn.querySelector('button') && !nextBtn.querySelector('button').disabled) {
             notifyPopupStatus('正在翻页...');
@@ -1181,26 +1776,28 @@
             const clickEl = nextBtn.querySelector('a') || nextBtn.querySelector('button') || nextBtn;
             clickEl.click();
 
-            setTimeout(() => {
-                const checkData = setInterval(() => {
-                    if (!isRunning) {
-                        clearInterval(checkData);
+            nextStepTimer = setTimeout(() => {
+                if (!isRunning || token !== currentStepToken) return;
+                scrollPollTimer = setInterval(() => {
+                    if (!isRunning || token !== currentStepToken) {
+                        clearInterval(scrollPollTimer);
+                        scrollPollTimer = null;
                         return;
                     }
                     if (globalJobQueue.length > 0) {
-                        clearInterval(checkData);
-                        // 延迟等待 React 将拦截到的 JSON 渲染成实际的 DOM 卡片
-                        setTimeout(() => {
-                            if (isRunning) {
+                        clearInterval(scrollPollTimer);
+                        scrollPollTimer = null;
+                        nextStepTimer = setTimeout(() => {
+                            if (isRunning && token === currentStepToken) {
                                 startScraping();
                             }
                         }, 2000);
                     }
                 }, 1000);
 
-                setTimeout(() => {
-                    if (globalJobQueue.length === 0 && isRunning) {
-                        clearInterval(checkData);
+                waitTimer = setTimeout(() => {
+                    if (globalJobQueue.length === 0 && isRunning && token === currentStepToken) {
+                        clearAllTimers();
                         notifyPopupStatus('翻页超时');
                         isRunning = false;
                     }

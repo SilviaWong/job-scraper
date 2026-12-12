@@ -3,21 +3,58 @@
 
     if (window !== window.parent) return;
 
+    const BRIDGE_EVENT_NAME = '__zhilian_ext_bridge__';
+
     let isRunning = false;
     let isAutoScroll = true;
     let skipScraped = true;
-    let scrapedIdsCache = new Set();
     let currentList = [];
     let currentIndex = 0;
     let scrapedData = [];
     let scrapedIds = new Set();
+    let blacklistedCompanies = new Set();
     let sessionProcessedIds = new Set(); // Track jobs processed in current run to prevent infinite loops
     let interceptedListJobs = new Map();
-    let interceptedDetailJobs = new Map(); // Store intercepted list JSON items
+    let interceptedDetailJobs = new Map(); // Store intercepted detail JSON items
     let waitTimer = null;
+    let nextStepTimer = null;
+    let restCountdownTimer = null;
+    let scrollPollTimer = null;
+    let currentStepToken = 0;
+    let isWaitingForDetail = false;
+    let currentProcessingJobId = null;
+    let lastIsEndPage = null;
     let jobsScrapedSinceRest = 0;
+    let nextRestLimit = getRandomInt(7, 11);
+    let sessionDetailCount = 0;
+    let nextDeepCooldownLimit = getRandomInt(25, 35);
 
     function getRandomInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+
+    function clearAllTimers() {
+        if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+        if (nextStepTimer) { clearTimeout(nextStepTimer); nextStepTimer = null; }
+        if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+        if (scrollPollTimer) { clearTimeout(scrollPollTimer); clearInterval(scrollPollTimer); scrollPollTimer = null; }
+    }
+
+    function normalizeCompanyNameForMatch(name) {
+        return cleanStr(name).replace(/[·.()\uff08\uff09\s]/g, '').toLowerCase();
+    }
+
+    function isCompanyBlacklisted(companyName) {
+        if (!companyName || blacklistedCompanies.size === 0) return false;
+        const raw = cleanStr(companyName);
+        const norm = normalizeCompanyNameForMatch(raw);
+        if (!norm) return false;
+        if (blacklistedCompanies.has(raw) || blacklistedCompanies.has(norm)) return true;
+        for (const blk of blacklistedCompanies) {
+            if (blk.length >= 2 && (norm === blk || norm.includes(blk) || blk.includes(norm))) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     function cleanStr(str) {
         if (str == null) return '';
@@ -117,9 +154,42 @@
     extractInitialState();
 
     function loadCache(callback) {
-        chrome.storage.local.get(['zhilian_scraped_v2'], (res) => {
-            scrapedData = Array.isArray(res.zhilian_scraped_v2) ? res.zhilian_scraped_v2 : [];
-            scrapedIds = new Set(scrapedData.map(d => d['职位ID']).filter(Boolean));
+        chrome.storage.local.get(['zhilian_scraped_v2', 'zhilian_single_details', 'blacklisted_companies'], (res) => {
+            const safeRes = (res && typeof res === 'object') ? res : {};
+            scrapedData = Array.isArray(safeRes.zhilian_scraped_v2) ? safeRes.zhilian_scraped_v2 : [];
+            const idSet = new Set(scrapedData.map(d => String((d && (d['职位ID'] || d.jobId)) || '')).filter(Boolean));
+            if (Array.isArray(safeRes.zhilian_single_details)) {
+                safeRes.zhilian_single_details.forEach(d => {
+                    const id = String((d && (d['职位ID'] || d.jobId)) || '');
+                    if (id) idSet.add(id);
+                });
+            }
+            scrapedIds = idSet;
+
+            const blkSet = new Set();
+            if (Array.isArray(safeRes.blacklisted_companies)) {
+                safeRes.blacklisted_companies.forEach(c => {
+                    const name = typeof c === 'string' ? c : (c && c.companyName ? c.companyName : '');
+                    const n = normalizeCompanyNameForMatch(name);
+                    if (n) blkSet.add(n);
+                });
+            }
+            blacklistedCompanies = blkSet;
+
+            if (typeof JobPilotApi !== 'undefined' && typeof JobPilotApi.fetch === 'function') {
+                JobPilotApi.fetch('/api/blacklist')
+                    .then(r => r.json())
+                    .then(data => {
+                        const list = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.companies) ? data.companies : []));
+                        list.forEach(item => {
+                            const name = typeof item === 'string' ? item : (item?.companyName || item?.name || '');
+                            const n = normalizeCompanyNameForMatch(name);
+                            if (n) blacklistedCompanies.add(n);
+                        });
+                    })
+                    .catch(() => {});
+            }
+
             if (callback) callback();
         });
     }
@@ -154,19 +224,54 @@
     }
 
     function notifyPopupStatus(statusText) {
-        chrome.runtime.sendMessage({
-            action: 'zhilian_status_update',
-            statusText: statusText,
-            count: scrapedData.length
-        });
+        try {
+            chrome.runtime.sendMessage({
+                action: 'zhilian_status_update',
+                isRunning,
+                statusText: statusText,
+                count: scrapedData.length
+            }).catch(() => {});
+        } catch (e) {}
     }
 
     function notifyPopupCount() {
-        chrome.runtime.sendMessage({
-            action: 'zhilian_status_update',
-            statusText: isRunning ? '抓取中...' : '闲置',
-            count: scrapedData.length
-        });
+        try {
+            chrome.runtime.sendMessage({
+                action: 'zhilian_status_update',
+                isRunning,
+                statusText: isRunning ? '抓取中...' : '闲置',
+                count: scrapedData.length
+            }).catch(() => {});
+        } catch (e) {}
+    }
+
+    function detectRiskControlDOM() {
+        const href = location.href || '';
+        if (href.includes('verify') || href.includes('captcha') || href.includes('security')) {
+            return '当前页面已跳转至安全验证页';
+        }
+        const riskSelectors = ['.geetest_panel_box', '.geetest_wind', '#nc_1_n1z', '.nc-container', 'iframe[src*="captcha"]', 'iframe[src*="verify"]'];
+        for (const sel of riskSelectors) {
+            const el = document.querySelector(sel);
+            if (el && (el.offsetWidth > 0 || el.offsetHeight > 0)) {
+                return '检测到智联安全验证/滑块弹窗';
+            }
+        }
+        return null;
+    }
+
+    function triggerRiskControlCircuitBreaker(reason) {
+        if (!isRunning && !isWaitingForDetail) return;
+        isRunning = false;
+        isWaitingForDetail = false;
+        currentProcessingJobId = null;
+        currentStepToken++;
+        clearAllTimers();
+        cancelDetailPanelReading();
+        const msg = `🚨 风控熔断: ${reason || '检测到验证请求'}，已自动暂停！`;
+        console.warn('[Zhilian Scraper]', msg);
+        notifyPopupStatus(msg);
+        showToast(`${msg} 请手动完成验证后再继续。`);
     }
 
     if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
@@ -175,6 +280,15 @@
                 isAutoScroll = request.autoScroll !== false;
                 skipScraped = request.skipScraped !== false;
                 if (!isRunning) {
+                    clearAllTimers();
+                    currentStepToken++;
+                    isWaitingForDetail = false;
+                    currentProcessingJobId = null;
+                    jobsScrapedSinceRest = 0;
+                    nextRestLimit = getRandomInt(7, 11);
+                    sessionDetailCount = 0;
+                    nextDeepCooldownLimit = getRandomInt(25, 35);
+                    if (!skipScraped) sessionProcessedIds.clear();
                     loadCache(() => {
                         startScraping();
                     });
@@ -182,13 +296,18 @@
                 sendResponse({ status: 'started' });
             } else if (request.action === 'zhilian_stop') {
                 isRunning = false;
-                clearTimeout(waitTimer);
+                isWaitingForDetail = false;
+                currentProcessingJobId = null;
+                currentStepToken++;
+                clearAllTimers();
+                cancelDetailPanelReading();
                 notifyPopupStatus('已暂停');
                 sendResponse({ status: 'stopped' });
             } else if (request.action === 'zhilian_clear') {
                 scrapedData = [];
                 scrapedIds.clear();
                 sessionProcessedIds.clear();
+                lastIsEndPage = null;
             } else if (request.action === 'zhilian_get_status') {
                 sendResponse({ isRunning, status: isRunning ? '正在运行...' : '闲置' });
             } else if (request.action === 'zhilian_scrape_single') {
@@ -199,11 +318,36 @@
         });
     }
 
-    window.addEventListener('message', (event) => {
-        if (event.source !== window || !event.data) return;
-        if (event.data.type === 'ZHILIAN_JOB_LIST') {
-            const data = event.data.data;
-            const jobList = data?.data?.data?.list || data?.data?.list || data?.positionList || [];
+    function handleInterceptedPayload(payload) {
+        if (!payload || !payload.type) return;
+
+        if (payload.type === 'ZHILIAN_RISK_CONTROL') {
+            triggerRiskControlCircuitBreaker(payload.message);
+            return;
+        }
+
+        if (payload.type === 'ZHILIAN_API_CACHE_RETURNED') {
+            if (Array.isArray(payload.listJobs)) {
+                payload.listJobs.forEach(job => {
+                    const id = job.number || job.jobId || (job.position && job.position.base && job.position.base.positionId);
+                    if (id) interceptedListJobs.set(String(id), job);
+                });
+            }
+            if (Array.isArray(payload.detailJobs)) {
+                payload.detailJobs.forEach(([id, detail]) => {
+                    if (id && detail) interceptedDetailJobs.set(String(id), detail);
+                });
+            }
+            return;
+        }
+
+        if (payload.type === 'ZHILIAN_JOB_LIST') {
+            const data = payload.data;
+            const dataNode = data?.data?.data || data?.data || {};
+            if (dataNode.isEndPage !== undefined) {
+                lastIsEndPage = dataNode.isEndPage;
+            }
+            const jobList = dataNode.list || data?.positionList || [];
 
             jobList.forEach(job => {
                 const id = job.number || job.jobId || (job.position && job.position.base && job.position.base.positionId);
@@ -211,21 +355,43 @@
                     interceptedListJobs.set(String(id), job);
                 }
             });
-        } else if (event.data.type === 'ZHILIAN_JOB_DETAIL') {
-            const data = event.data.data;
+        } else if (payload.type === 'ZHILIAN_JOB_DETAIL') {
+            const data = payload.data;
             const jobInfo = data?.data || data || {};
             const pos = jobInfo.detailedPosition || jobInfo.position || jobInfo.jobDetail?.detailedPosition || jobInfo.jobDetail?.position || jobInfo.jobDetail || jobInfo;
-            const jobId = cleanStr(pos.number || pos.positionNumber || (pos.base && pos.base.positionNumber) || jobInfo.number || jobInfo.positionNumber || data?.number);
+            const jobId = cleanStr(payload.jobId || pos.number || pos.positionNumber || (pos.base && pos.base.positionNumber) || jobInfo.number || jobInfo.positionNumber || data?.number);
 
             if (jobId) {
                 interceptedDetailJobs.set(jobId, jobInfo);
             }
 
-            if (isRunning) {
+            // 仅当正在等待且 jobId 与当前卡片严格匹配时才触发，彻底杜绝张冠李戴和跳卡
+            if (isRunning && isWaitingForDetail && jobId && jobId === currentProcessingJobId) {
                 onDetailApiCaptured(jobInfo);
             }
         }
+    }
+
+    window.addEventListener(BRIDGE_EVENT_NAME, (event) => {
+        try {
+            const payload = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
+            handleInterceptedPayload(payload);
+        } catch (e) {}
     });
+
+    window.addEventListener('message', (event) => {
+        if (event.source !== window || !event.data || !event.data.type) return;
+        handleInterceptedPayload(event.data);
+    });
+
+    function requestZhilianApiCache() {
+        try {
+            window.dispatchEvent(new CustomEvent(BRIDGE_EVENT_NAME, {
+                detail: JSON.stringify({ type: 'ZHILIAN_REQUEST_API_CACHE' })
+            }));
+        } catch (e) {}
+    }
+    requestZhilianApiCache();
 
     function upsertData(jobId, row, callback) {
         const today = new Date();
@@ -254,7 +420,7 @@
     }
 
     function onDetailApiCaptured(json) {
-        clearTimeout(waitTimer);
+        if (!isRunning || !isWaitingForDetail) return;
 
         const data = json || {};
         const jobDetailData = data.jobDetail || data;
@@ -273,12 +439,17 @@
             (data.detailedPosition && data.detailedPosition.positionNumber) ||
             data.number
         );
-        const finalJobId = jobId || (currentList[currentIndex] ? currentList[currentIndex].jobId : null);
+        const finalJobId = jobId || currentProcessingJobId;
 
-        if (!finalJobId) {
-            scheduleNextJob();
+        if (!finalJobId || (currentProcessingJobId && finalJobId !== currentProcessingJobId)) {
             return;
         }
+
+        // 立即锁定当前步骤状态，防止后续延迟回调重复触发 scheduleNextJob 造成跳卡
+        isWaitingForDetail = false;
+        currentProcessingJobId = null;
+        currentStepToken++;
+        clearAllTimers();
 
         let row;
         if (interceptedListJobs.has(finalJobId)) {
@@ -374,10 +545,19 @@
         row['职位链接'] = row.positionURL || `https://www.zhaopin.com/jobdetail/${finalJobId}.htm`;
         row['干净链接'] = row['职位链接'];
 
+        row['发布时间'] = cleanStr(
+            row.firstPublishTime || pos.positionPublishTime || pos.publishTime || row.publishTime
+        );
         row['页面更新时间'] = cleanStr(
-            pos.positionPublishTime || pos.publishTime || row.publishTime
+            pos.positionUpdateTime || pos.updateTime || pos.positionUpdateTimeText || pos.positionPublishTime || pos.publishTime || row.publishTime
         );
 
+        sessionProcessedIds.add(String(finalJobId));
+        if (currentList[currentIndex] && currentList[currentIndex].jobId === finalJobId && currentList[currentIndex].el) {
+            currentList[currentIndex].el.style.outline = '2px solid #00bebd';
+            currentList[currentIndex].el.style.outlineOffset = '-2px';
+            currentList[currentIndex].el.style.borderRadius = '8px';
+        }
         upsertData(finalJobId, row, () => {
             console.log(`✅ [已更新 ${scrapedData.length}] ${finalJobId} | ${row['职位名称']} | ${row['公司全称']} | ${row['薪资待遇']}`);
             scheduleNextJob();
@@ -740,22 +920,135 @@
         }, 3000);
     }
 
+    // 拟人化右侧详情面板阅读滚动（随机 2~3 次平滑滚动）
+    let detailReadSession = null;
+    let detailReadSeq = 0;
+
+    function cancelDetailPanelReading() {
+        if (detailReadSession) {
+            detailReadSession.cancelled = true;
+            detailReadSession = null;
+        }
+    }
+
+    function findZhilianDetailScrollContainer() {
+        const detailNode = document.querySelector('.job-detail-modules__detail, .describtion-card__detail-content, .job-detail-card__body, .job-detail-content');
+        let node = detailNode;
+        while (node && node !== document.body) {
+            if (node.scrollHeight - node.clientHeight > 20) {
+                try {
+                    const oy = getComputedStyle(node).overflowY;
+                    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return node;
+                } catch (e) {}
+            }
+            node = node.parentElement;
+        }
+        return null;
+    }
+
+    function simulateDetailPanelScroll(initialDelay = getRandomInt(800, 1400)) {
+        cancelDetailPanelReading();
+        const session = { id: ++detailReadSeq, cancelled: false };
+        detailReadSession = session;
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        (async () => {
+            await sleep(initialDelay);
+            if (!isRunning || detailReadSession !== session || session.cancelled) return;
+            const container = findZhilianDetailScrollContainer();
+            if (!container) return;
+
+            const scrollCount = getRandomInt(2, 3);
+            for (let i = 0; i < scrollCount; i++) {
+                if (!isRunning || detailReadSession !== session || session.cancelled || !container.isConnected) return;
+                const remaining = (container.scrollHeight - container.clientHeight) - container.scrollTop;
+                if (remaining <= 8) return;
+                const delta = (i > 0 && container.scrollTop > 120 && Math.random() < 0.15)
+                    ? -getRandomInt(80, 160)
+                    : Math.min(remaining, getRandomInt(180, 360));
+                if (typeof container.scrollBy === 'function') {
+                    container.scrollBy({ top: delta, behavior: 'smooth' });
+                } else {
+                    container.scrollTop += delta;
+                }
+                if (i < scrollCount - 1) await sleep(getRandomInt(650, 1400));
+            }
+        })().catch(() => {});
+    }
+
+    function simulateRealClick(element) {
+        if (!element) return;
+        let clientX = getRandomInt(150, 380);
+        let clientY = getRandomInt(200, 560);
+        try {
+            const rect = element.getBoundingClientRect();
+            if (rect && rect.width > 4 && rect.height > 4) {
+                clientX = Math.max(1, Math.round(rect.left + rect.width * (0.28 + Math.random() * 0.44)));
+                clientY = Math.max(1, Math.round(rect.top + rect.height * (0.28 + Math.random() * 0.44)));
+            }
+        } catch (e) {}
+
+        const baseInit = { view: window, bubbles: true, cancelable: true, clientX, clientY };
+        try {
+            ['pointerover', 'mouseover', 'mousemove'].forEach(type => {
+                element.dispatchEvent(new MouseEvent(type, { ...baseInit, buttons: 0 }));
+            });
+            setTimeout(() => {
+                try {
+                    ['pointerdown', 'mousedown'].forEach(type => {
+                        element.dispatchEvent(new MouseEvent(type, { ...baseInit, button: 0, buttons: 1 }));
+                    });
+                } catch (e) {}
+                setTimeout(() => {
+                    try {
+                        ['pointerup', 'mouseup', 'click'].forEach(type => {
+                            element.dispatchEvent(new MouseEvent(type, { ...baseInit, button: 0, buttons: 0 }));
+                        });
+                    } catch (e) {
+                        try { element.click(); } catch (err) {}
+                    }
+                }, getRandomInt(55, 130));
+            }, getRandomInt(18, 45));
+        } catch (e) {
+            try { element.click(); } catch (err) {}
+        }
+    }
+
+    function buildListLookupIndex() {
+        const byTitleComp = new Map();
+        const byTitle = new Map();
+        for (const [id, job] of interceptedListJobs.entries()) {
+            const rawTitle = job.name || job.jobName || (job.position && job.position.base && job.position.base.positionName) || '';
+            const rawComp = job.companyName || (job.company && job.company.name) || '';
+            const tKey = rawTitle.replace(/\s+/g, '');
+            const cKey = rawComp.replace(/\s+/g, '');
+            if (!tKey) continue;
+            if (cKey) {
+                const tc = `${tKey}|${cKey}`;
+                if (!byTitleComp.has(tc)) byTitleComp.set(tc, []);
+                byTitleComp.get(tc).push(id);
+            }
+            if (!byTitle.has(tKey)) byTitle.set(tKey, []);
+            byTitle.get(tKey).push(id);
+        }
+        return { byTitleComp, byTitle };
+    }
+
     function collectJobsFromDOM() {
         const seen = new Set();
         const list = [];
+        const { byTitleComp, byTitle } = buildListLookupIndex();
 
         // 1. 优先获取主列表内的职位卡片，保证从上到下的顺序
-        const allCards = document.querySelectorAll('.job-list-panel .job-card, .job-card, .position-list-item, [class*="joblist-box"]');
+        const allCards = document.querySelectorAll('.job-list-panel .job-card, .job-card, .position-list-item');
 
         if (allCards.length > 0) {
             allCards.forEach(card => {
-                // 排除隐藏的卡片 (通过判断 offset 属性过滤)
                 if (!(card.offsetWidth || card.offsetHeight || card.getClientRects().length)) return;
 
                 let targetLink = card.querySelector('a');
                 let jobId = null;
 
-                // 尝试从卡片内的所有链接提取 jobId
+                // 尝试从卡片内的链接提取 jobId
                 const links = card.querySelectorAll('a');
                 for (let link of links) {
                     const href = link.getAttribute('href') || link.dataset.savedHref || '';
@@ -767,21 +1060,19 @@
                     }
                 }
 
-                // 高度鲁棒回退策略: 如果没有从链接找到ID，通过标题匹配从已拦截的列表中绑定到卡片
-                if (!jobId && interceptedListJobs.size > 0) {
-                    const elText = card.innerText ? card.innerText.replace(/\s+/g, '') : '';
-                    for (let [id, job] of interceptedListJobs.entries()) {
-                        if (seen.has(id)) continue;
+                const titleEl = card.querySelector('.job-card__title-clamp .vue-clamp__text[aria-label], .job-card__title-main, .vue-clamp__text, .job-card__name, .jobinfo__name');
+                const titleText = cleanStr(titleEl ? (titleEl.getAttribute('aria-label') || titleEl.textContent) : '');
+                const compEl = card.querySelector('.job-card__company-name, .company-name');
+                const compText = cleanStr(compEl ? (compEl.getAttribute('title') || compEl.textContent) : '');
 
-                        const title = job.name || job.jobName || (job.position && job.position.base && job.position.base.positionName);
-                        const company = job.companyName || (job.company && job.company.name) || '';
-                        if (!title) continue;
-
-                        const cleanTitle = title.replace(/\s+/g, '');
-                        const cleanCompany = company.replace(/\s+/g, '');
-
-                        if (elText.includes(cleanTitle) && (!cleanCompany || elText.includes(cleanCompany))) {
-                            jobId = id;
+                // O(1) 索引匹配：优先用完整标题+公司名匹配，回退仅标题匹配（避免整卡 innerText 触发重排）
+                if (!jobId && titleText) {
+                    const tKey = titleText.replace(/\s+/g, '');
+                    const cKey = compText.replace(/\s+/g, '');
+                    const candidates = (cKey && byTitleComp.get(`${tKey}|${cKey}`)) || byTitle.get(tKey) || [];
+                    for (const cid of candidates) {
+                        if (!seen.has(cid)) {
+                            jobId = cid;
                             break;
                         }
                     }
@@ -789,22 +1080,21 @@
 
                 if (jobId && !seen.has(jobId)) {
                     seen.add(jobId);
-                    list.push({ jobId, el: card, link: targetLink || card });
+                    const listObj = interceptedListJobs.get(String(jobId));
+                    const companyName = compText || cleanStr(listObj && (listObj.companyName || (listObj.company && listObj.company.name)));
+                    list.push({ jobId: String(jobId), el: card, link: targetLink || card, jobName: titleText, companyName });
                 }
             });
         } else {
-            // 如果没找到卡片容器，降级回全局查找 a 标签
             document.querySelectorAll('a').forEach(link => {
-                // 排除隐藏的链接
                 if (!(link.offsetWidth || link.offsetHeight || link.getClientRects().length)) return;
-
                 const href = link.getAttribute('href') || link.dataset.savedHref || '';
                 const m = href.match(/(CCL\d+J\d+)|(CC\d+J\d+)/) || href.match(/\/jobdetail\/([^.?#]+)/);
                 const jobId = m ? (m[1] || m[2] || m[3]) : null;
                 if (jobId && !seen.has(jobId)) {
                     seen.add(jobId);
                     let el = link.closest('[class*="item"], [class*="card"], [class*="box"]') || link;
-                    list.push({ jobId, el: el, link: link });
+                    list.push({ jobId: String(jobId), el: el, link: link, jobName: '', companyName: '' });
                 }
             });
         }
@@ -812,14 +1102,36 @@
         return list;
     }
 
-    function isJobUnprocessed(jobId) {
-        const idStr = String(jobId);
+    function isJobUnprocessed(job) {
+        const idStr = String(job.jobId);
         if (sessionProcessedIds.has(idStr)) return false;
-        if (skipScraped && scrapedIdsCache.has(idStr)) return false;
+        if (skipScraped && scrapedIds.has(idStr)) {
+            sessionProcessedIds.add(idStr);
+            return false;
+        }
+        if (job.companyName && isCompanyBlacklisted(job.companyName)) {
+            sessionProcessedIds.add(idStr);
+            console.log(`[Zhilian Scraper] 🚫 跳过黑名单企业职位: 【${job.companyName}】${job.jobName || idStr}`);
+            return false;
+        }
         return true;
     }
 
     function startScraping() {
+        clearAllTimers();
+        isWaitingForDetail = false;
+        currentProcessingJobId = null;
+
+        const riskReason = detectRiskControlDOM();
+        if (riskReason) {
+            triggerRiskControlCircuitBreaker(riskReason);
+            return;
+        }
+
+        if (interceptedListJobs.size === 0) {
+            requestZhilianApiCache();
+        }
+
         const allJobs = collectJobsFromDOM();
         if (allJobs.length === 0) {
             alert('未发现职位卡片！请先搜索职位，等列表加载完毕后再开始。');
@@ -828,8 +1140,7 @@
             return;
         }
 
-        scrapedIdsCache = new Set(scrapedData.map(d => String(d['职位ID'])));
-        currentList = allJobs.filter(j => isJobUnprocessed(j.jobId));
+        currentList = allJobs.filter(isJobUnprocessed);
         currentIndex = 0;
         isRunning = true;
 
@@ -848,120 +1159,231 @@
 
     function processNext() {
         if (!isRunning) return;
+        clearAllTimers();
+        cancelDetailPanelReading();
+
+        const riskReason = detectRiskControlDOM();
+        if (riskReason) {
+            triggerRiskControlCircuitBreaker(riskReason);
+            return;
+        }
 
         if (currentIndex >= currentList.length) {
+            isWaitingForDetail = false;
+            currentProcessingJobId = null;
             if (isAutoScroll) { loadMoreByScroll(); }
             else { alert('🎉 本批职位全部抓完！'); isRunning = false; notifyPopupStatus('完毕'); }
             return;
         }
 
         const job = currentList[currentIndex];
-        sessionProcessedIds.add(job.jobId);
-        notifyPopupStatus(`正在点击第 ${currentIndex + 1}/${currentList.length}`);
+        const stepToken = ++currentStepToken;
+        isWaitingForDetail = true;
+        currentProcessingJobId = job.jobId;
+        if (job.el && job.el.style) {
+            job.el.style.outline = '2px solid #f59e0b';
+            job.el.style.outlineOffset = '-2px';
+            job.el.style.borderRadius = '8px';
+        }
+        notifyPopupStatus(`正在处理第 ${currentIndex + 1}/${currentList.length}: ${job.jobName || job.jobId}`);
 
         try {
             job.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         } catch (e) { }
 
-        setTimeout(() => {
-            const cachedDetail = interceptedDetailJobs.get(job.jobId);
+        waitTimer = setTimeout(() => {
+            if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
 
-            if (cachedDetail) {
-                onDetailApiCaptured(cachedDetail);
-            } else {
-                const simulateClick = (element) => {
-                    if (!element) return;
-                    try {
-                        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(eventType => {
-                            element.dispatchEvent(new MouseEvent(eventType, {
-                                view: window,
-                                bubbles: true,
-                                cancelable: true,
-                                buttons: 1
-                            }));
-                        });
-                    } catch (e) {
-                        try { element.click(); } catch (err) { }
-                    }
-                };
-
-                try {
-                    const clickTarget = job.el.querySelector('.job-card__title-main, .job-card__title-row, .vue-clamp__text, .job-card__name, .jobinfo__name, a') || job.link || job.el;
-                    simulateClick(clickTarget);
-                } catch (e) { }
-
-                waitTimer = setTimeout(() => {
-                    try { simulateClick(job.el); } catch (e) { }
-                    waitTimer = setTimeout(() => {
-                        // 1. 检查是否在等待期间成功拦截到职位详情
-                        const lastCheck = interceptedDetailJobs.get(job.jobId);
-                        if (lastCheck) {
-                            onDetailApiCaptured(lastCheck);
-                            return;
-                        }
-
-                        // 2. 兜底策略：尝试从右侧详情区域提取已渲染的 DOM 详情
-                        const domDetail = extractDetailFromDOM();
-                        if (domDetail && (domDetail['职位名称'] || domDetail['职位描述'])) {
-                            console.log(`[Zhilian] Detail API not captured for ${job.jobId}, using DOM fallback.`);
-                            const row = {
-                                jobId: job.jobId,
-                                platform: 'zhilian',
-                                dataSource: 'zhilian_scraped_v2',
-                                '平台': 'zhilian',
-                                '数据来源': 'zhilian_scraped_v2',
-                                '职位ID': job.jobId,
-                                '职位链接': `https://www.zhaopin.com/jobdetail/${job.jobId}.htm`,
-                                '干净链接': `https://www.zhaopin.com/jobdetail/${job.jobId}.htm`,
-                                ...domDetail
-                            };
-                            if (interceptedListJobs.has(job.jobId)) {
-                                const listJob = interceptedListJobs.get(job.jobId);
-                                row['公司全称'] = row['公司全称'] || listJob.companyName || (listJob.company && listJob.company.name) || '';
-                                row['公司名称'] = row['公司名称'] || row['公司全称'];
-                                row['职位名称'] = row['职位名称'] || listJob.name || listJob.jobName || '';
-                                row['薪资待遇'] = row['薪资待遇'] || listJob.salary60 || listJob.salary || '';
-                            }
-                            upsertData(job.jobId, row, () => {
-                                scheduleNextJob();
-                            });
-                            return;
-                        }
-
-                        console.warn(`[Zhilian] Detail API not captured for ${job.jobId}, skipping.`);
-                        scheduleNextJob();
-                    }, 4000);
-                }, 2000);
+            // 仅首卡且已截获详情缓存时直接读取并模拟阅读滚动
+            if (currentIndex === 0) {
+                const cachedDetail = interceptedDetailJobs.get(job.jobId);
+                if (cachedDetail) {
+                    simulateDetailPanelScroll(400);
+                    onDetailApiCaptured(cachedDetail);
+                    return;
+                }
             }
-        }, getRandomInt(400, 900));
+
+            try {
+                const clickTarget = job.el.querySelector('.job-card__title-main, .job-card__title-row, .vue-clamp__text, .job-card__name, .jobinfo__name') || job.el;
+                simulateRealClick(clickTarget);
+            } catch (e) { }
+
+            simulateDetailPanelScroll(getRandomInt(1000, 1650));
+
+            waitTimer = setTimeout(() => {
+                if (!isRunning || !isWaitingForDetail || stepToken !== currentStepToken) return;
+
+                const lastCheck = interceptedDetailJobs.get(job.jobId);
+                if (lastCheck) {
+                    onDetailApiCaptured(lastCheck);
+                    return;
+                }
+
+                // 兜底策略：从右侧详情 DOM 提取
+                const domDetail = extractDetailFromDOM();
+                if (domDetail && (domDetail['职位名称'] || domDetail['职位描述'])) {
+                    console.log(`[Zhilian] Detail API not captured for ${job.jobId}, using DOM fallback.`);
+                    isWaitingForDetail = false;
+                    currentProcessingJobId = null;
+                    currentStepToken++;
+                    clearAllTimers();
+                    sessionProcessedIds.add(job.jobId);
+
+                    const row = {
+                        jobId: job.jobId,
+                        platform: 'zhilian',
+                        dataSource: 'zhilian_scraped_v2',
+                        '平台': 'zhilian',
+                        '数据来源': 'zhilian_scraped_v2',
+                        '职位ID': job.jobId,
+                        '职位链接': `https://www.zhaopin.com/jobdetail/${job.jobId}.htm`,
+                        '干净链接': `https://www.zhaopin.com/jobdetail/${job.jobId}.htm`,
+                        ...domDetail
+                    };
+                    if (interceptedListJobs.has(job.jobId)) {
+                        const listJob = interceptedListJobs.get(job.jobId);
+                        row['公司全称'] = row['公司全称'] || listJob.companyName || (listJob.company && listJob.company.name) || '';
+                        row['公司名称'] = row['公司名称'] || row['公司全称'];
+                        row['职位名称'] = row['职位名称'] || listJob.name || listJob.jobName || '';
+                        row['薪资待遇'] = row['薪资待遇'] || listJob.salary60 || listJob.salary || '';
+                        row['发布时间'] = row['发布时间'] || listJob.firstPublishTime || listJob.publishTime || '';
+                    }
+                    upsertData(job.jobId, row, () => {
+                        scheduleNextJob();
+                    });
+                    return;
+                }
+
+                console.warn(`[Zhilian] Detail API not captured for ${job.jobId}, skipping.`);
+                isWaitingForDetail = false;
+                currentProcessingJobId = null;
+                sessionProcessedIds.add(job.jobId);
+                scheduleNextJob();
+            }, getRandomInt(3800, 5000));
+        }, getRandomInt(700, 1150));
     }
 
     function scheduleNextJob() {
         if (!isRunning) return;
+        clearAllTimers();
+        isWaitingForDetail = false;
+        currentProcessingJobId = null;
+        const token = ++currentStepToken;
         currentIndex++;
         jobsScrapedSinceRest++;
+        sessionDetailCount++;
 
         if (currentIndex >= currentList.length) {
-            if (isAutoScroll) { setTimeout(loadMoreByScroll, 1500); }
-            else { alert('🎉 本批职位全部抓完！'); isRunning = false; notifyPopupStatus('完毕'); }
+            if (isAutoScroll) {
+                nextStepTimer = setTimeout(() => {
+                    if (isRunning && token === currentStepToken) loadMoreByScroll();
+                }, getRandomInt(1400, 2200));
+            } else {
+                alert('🎉 本批职位全部抓完！');
+                isRunning = false;
+                notifyPopupStatus('完毕');
+            }
             return;
         }
 
-        const delay = getRandomInt(1500, 3500);
+        // 深度冷却：每抓 25~35 条休眠 120~180s
+        if (sessionDetailCount >= nextDeepCooldownLimit) {
+            sessionDetailCount = 0;
+            nextDeepCooldownLimit = getRandomInt(25, 35);
+            jobsScrapedSinceRest = 0;
+            nextRestLimit = getRandomInt(7, 11);
+
+            let remainingSec = getRandomInt(120, 180);
+            notifyPopupStatus(`🧊 深度冷却中 (${remainingSec}s)...`);
+            restCountdownTimer = setInterval(() => {
+                remainingSec--;
+                if (remainingSec > 0 && isRunning && token === currentStepToken) {
+                    notifyPopupStatus(`🧊 深度冷却中 (${remainingSec}s)...`);
+                } else if (restCountdownTimer) {
+                    clearInterval(restCountdownTimer);
+                    restCountdownTimer = null;
+                }
+            }, 1000);
+            nextStepTimer = setTimeout(() => {
+                if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+                if (isRunning && token === currentStepToken) processNext();
+            }, remainingSec * 1000);
+            return;
+        }
+
+        // 阶段小休：每抓 7~11 条休眠 18~32s
+        if (jobsScrapedSinceRest >= nextRestLimit) {
+            jobsScrapedSinceRest = 0;
+            nextRestLimit = getRandomInt(7, 11);
+            let remainingSec = getRandomInt(18, 32);
+            notifyPopupStatus(`☕ 防风控休眠 (${remainingSec}s)...`);
+            restCountdownTimer = setInterval(() => {
+                remainingSec--;
+                if (remainingSec > 0 && isRunning && token === currentStepToken) {
+                    notifyPopupStatus(`☕ 防风控休眠 (${remainingSec}s)...`);
+                } else if (restCountdownTimer) {
+                    clearInterval(restCountdownTimer);
+                    restCountdownTimer = null;
+                }
+            }, 1000);
+            nextStepTimer = setTimeout(() => {
+                if (restCountdownTimer) { clearInterval(restCountdownTimer); restCountdownTimer = null; }
+                if (isRunning && token === currentStepToken) processNext();
+            }, remainingSec * 1000);
+            return;
+        }
+
+        // 单条间隔：3.2~6.2s，20% 概率额外深读停顿
+        let delay = getRandomInt(3200, 6200);
+        if (Math.random() < 0.2) {
+            delay += getRandomInt(1800, 3500);
+        }
         notifyPopupStatus(`安全休眠 ${(delay / 1000).toFixed(1)}s`);
-        setTimeout(() => {
-            processNext();
+        nextStepTimer = setTimeout(() => {
+            if (isRunning && token === currentStepToken) processNext();
         }, delay);
     }
 
+    function findListScrollContainer() {
+        const panel = document.querySelector('.job-list-panel');
+        if (!panel) return null;
+        let node = panel;
+        while (node && node !== document.body) {
+            if (node.scrollHeight - node.clientHeight > 20) {
+                try {
+                    const oy = getComputedStyle(node).overflowY;
+                    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return node;
+                } catch (e) {}
+            }
+            node = node.parentElement;
+        }
+        return null;
+    }
+
     function loadMoreByScroll() {
-        notifyPopupStatus(`等待新数据加载...`);
+        clearAllTimers();
+        cancelDetailPanelReading();
+        const token = ++currentStepToken;
+        notifyPopupStatus(`正在滚动加载新职位...`);
 
         let attempts = 0;
-        const poll = setInterval(() => {
+        const stepScroll = () => {
+            if (!isRunning || token !== currentStepToken) return;
             attempts++;
 
-            window.scrollBy({ top: 300, behavior: 'smooth' });
+            const scrollBox = findListScrollContainer();
+            const delta = getRandomInt(450, 850);
+            if (scrollBox) {
+                if (typeof scrollBox.scrollBy === 'function') {
+                    scrollBox.scrollBy({ top: delta, behavior: 'smooth' });
+                } else {
+                    scrollBox.scrollTop += delta;
+                }
+            } else {
+                window.scrollBy({ top: delta, behavior: 'smooth' });
+            }
+
             const nextBtn = Array.from(document.querySelectorAll('button, a')).find(el =>
                 el.innerText && el.innerText.trim() === '下一页' &&
                 !el.disabled &&
@@ -972,23 +1394,30 @@
             );
 
             if (attempts === 1 && nextBtn) {
-                nextBtn.click();
+                simulateRealClick(nextBtn);
             }
 
-            scrapedIdsCache = new Set(scrapedData.map(d => String(d['职位ID'])));
-            const newJobs = collectJobsFromDOM().filter(j => isJobUnprocessed(j.jobId));
+            const newJobs = collectJobsFromDOM().filter(isJobUnprocessed);
             if (newJobs.length > 0) {
-                clearInterval(poll);
-                const wait = getRandomInt(2000, 3500);
-                notifyPopupStatus(`等待新卡片渲染 (${(wait / 1000).toFixed(1)}s)`);
-                setTimeout(() => { if (isRunning) startScraping(); }, wait);
-            } else if (attempts >= 24) {
-                clearInterval(poll);
+                const wait = getRandomInt(1800, 3000);
+                notifyPopupStatus(`发现 ${newJobs.length} 个新职位，等待 ${(wait / 1000).toFixed(1)}s`);
+                nextStepTimer = setTimeout(() => {
+                    if (isRunning && token === currentStepToken) startScraping();
+                }, wait);
+                return;
+            }
+
+            if (attempts >= 12 && (lastIsEndPage === 1 || attempts >= 20)) {
                 alert(`🎉 抓取完毕！已滚动至列表末尾，共缓存 ${scrapedData.length} 条数据。`);
                 isRunning = false;
                 notifyPopupStatus('完毕');
+                return;
             }
-        }, 500);
+
+            scrollPollTimer = setTimeout(stepScroll, getRandomInt(900, 1500));
+        };
+
+        scrollPollTimer = setTimeout(stepScroll, getRandomInt(600, 1000));
     }
 
     function injectFloatingButton() {
