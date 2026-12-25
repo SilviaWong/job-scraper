@@ -78,7 +78,7 @@
     // ==========================================
 
     function isCompanyPage() {
-        return /\/gongsi\/[a-zA-Z0-9_~-]+\.html/.test(location.pathname);
+        return /\/gongsi\/(?:job\/)?[a-zA-Z0-9_~-]+\.html/.test(location.pathname);
     }
 
     function extractInlineScriptData() {
@@ -515,7 +515,439 @@
         };
 
         document.body.appendChild(btn);
+        injectClickCaptureToggleButton();
     }
+
+    // ==========================================
+    // 公司页「点击职位卡片即采集」模块
+    // ==========================================
+
+    const CLICK_CAPTURE_STORAGE_KEY = 'boss_company_click_capture_enabled';
+    let clickCaptureEnabled = true;
+    let clickCaptureToken = 0;
+    let pendingClickCapture = null;
+    let pendingClickTimer = null;
+
+    const interceptedListJobs = new Map();
+    const interceptedDetailJobs = new Map();
+    const capturedJobIds = new Set();
+
+    function loadClickCapturePrefsAndIds() {
+        try {
+            chrome.storage.local.get([CLICK_CAPTURE_STORAGE_KEY, 'boss_scraped_v2', 'boss_single_details'], (res) => {
+                if (chrome.runtime && chrome.runtime.lastError) return;
+                const safe = (res && typeof res === 'object') ? res : {};
+                if (typeof safe[CLICK_CAPTURE_STORAGE_KEY] === 'boolean') {
+                    clickCaptureEnabled = safe[CLICK_CAPTURE_STORAGE_KEY];
+                }
+                [safe.boss_scraped_v2, safe.boss_single_details].forEach(arr => {
+                    if (!Array.isArray(arr)) return;
+                    arr.forEach(d => {
+                        if (!d || typeof d !== 'object') return;
+                        const id = cleanStr(d.jobId || d['职位ID'] || d.encryptJobId || d?.zpData?.jobInfo?.encryptId);
+                        if (id) capturedJobIds.add(id);
+                    });
+                });
+                updateClickCaptureToggleUI();
+                markExistingCapturedCards();
+            });
+        } catch (e) {}
+    }
+
+    function updateClickCaptureToggleUI() {
+        const toggleBtn = document.getElementById('__boss_company_click_capture_btn__');
+        if (!toggleBtn) return;
+        if (clickCaptureEnabled) {
+            toggleBtn.style.background = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
+            toggleBtn.style.boxShadow = '0 4px 14px rgba(16, 185, 129, 0.4)';
+            toggleBtn.innerHTML = `<span>👆</span><span>点卡采集: 开启</span>`;
+        } else {
+            toggleBtn.style.background = 'linear-gradient(135deg, #64748b 0%, #475569 100%)';
+            toggleBtn.style.boxShadow = '0 4px 12px rgba(71, 85, 105, 0.35)';
+            toggleBtn.innerHTML = `<span>⏸️</span><span>点卡采集: 关闭</span>`;
+        }
+    }
+
+    function injectClickCaptureToggleButton() {
+        if (document.getElementById('__boss_company_click_capture_btn__')) return;
+        const toggleBtn = document.createElement('div');
+        toggleBtn.id = '__boss_company_click_capture_btn__';
+        toggleBtn.style.cssText = `
+            position: fixed;
+            bottom: 132px;
+            right: 24px;
+            z-index: 999999;
+            color: #ffffff;
+            padding: 10px 18px;
+            border-radius: 24px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.25s ease;
+            user-select: none;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+        `;
+        toggleBtn.onclick = () => {
+            clickCaptureEnabled = !clickCaptureEnabled;
+            updateClickCaptureToggleUI();
+            try {
+                chrome.storage.local.set({ [CLICK_CAPTURE_STORAGE_KEY]: clickCaptureEnabled });
+            } catch (e) {}
+            showToast(clickCaptureEnabled ? '👆 已开启：点击左侧职位卡片即自动采集' : '⏸️ 已暂停公司页点卡采集', true);
+        };
+        document.body.appendChild(toggleBtn);
+        updateClickCaptureToggleUI();
+    }
+
+    function containsPuaChars(str) {
+        return typeof str === 'string' && /[\uE000-\uF8FF]/.test(str);
+    }
+
+    function pickCleanSalary(apiSalary, domSalary) {
+        const apiClean = cleanStr(apiSalary);
+        if (apiClean && !containsPuaChars(apiClean)) return apiClean;
+        const domClean = cleanStr(domSalary);
+        if (domClean && !containsPuaChars(domClean)) return domClean;
+        return apiClean || '';
+    }
+
+    function extractCleanDescText(descNode) {
+        if (!descNode) return '';
+        try {
+            const rendered = typeof descNode.innerText === 'string' ? descNode.innerText.trim() : '';
+            if (rendered) return cleanMultiLineStr(rendered);
+            const clone = descNode.cloneNode(true);
+            clone.querySelectorAll('style, script').forEach(el => el.remove());
+            return cleanMultiLineStr(clone.textContent || '');
+        } catch (e) {
+            return cleanMultiLineStr(descNode.innerText || descNode.textContent || '');
+        }
+    }
+
+    function extractJobIdFromCard(cardEl) {
+        if (!cardEl) return '';
+        const link = cardEl.querySelector('a[href*="/job_detail/"]');
+        if (link) {
+            const href = link.getAttribute('href') || '';
+            const m = href.match(/\/job_detail\/([^.?#]+)\.html/);
+            if (m && m[1]) return m[1];
+        }
+        const ka = cardEl.getAttribute('ka') || '';
+        if (ka && ka.length > 20) return ka;
+        return '';
+    }
+
+    function markCardVisualState(cardEl, state) {
+        if (!cardEl || !cardEl.style) return;
+        if (state === 'loading') {
+            cardEl.style.outline = '2px solid #f59e0b';
+            cardEl.style.outlineOffset = '-2px';
+            cardEl.style.borderRadius = '8px';
+        } else if (state === 'done') {
+            cardEl.style.outline = '2px solid #10b981';
+            cardEl.style.outlineOffset = '-2px';
+            cardEl.style.borderRadius = '8px';
+            if (!cardEl.querySelector('.__boss_captured_badge__')) {
+                const badge = document.createElement('span');
+                badge.className = '__boss_captured_badge__';
+                badge.textContent = '✅ 已采集';
+                badge.style.cssText = `
+                    display: inline-block; margin-left: 6px; padding: 1px 6px;
+                    font-size: 11px; font-weight: 600; color: #047857;
+                    background: #d1fae5; border-radius: 4px; vertical-align: middle;
+                `;
+                const titleBox = cardEl.querySelector('.job-title');
+                if (titleBox) titleBox.appendChild(badge);
+            }
+        }
+    }
+
+    function markExistingCapturedCards() {
+        if (capturedJobIds.size === 0) return;
+        document.querySelectorAll('.job-card-box').forEach(cardEl => {
+            const id = extractJobIdFromCard(cardEl);
+            if (id && capturedJobIds.has(id)) {
+                markCardVisualState(cardEl, 'done');
+            }
+        });
+    }
+
+    function buildRowFromDetailApi(jobId, detailJson) {
+        const data = detailJson.zpData || detailJson.data || detailJson;
+        const job = data.jobInfo || {};
+        const boss = data.bossInfo || {};
+        const brand = data.brandComInfo || {};
+
+        let row = interceptedListJobs.has(jobId)
+            ? JSON.parse(JSON.stringify(interceptedListJobs.get(jobId)))
+            : {};
+
+        row.jobDetail = detailJson;
+        row.jobId = jobId;
+        row['职位ID'] = jobId;
+        row['职位名称'] = cleanStr(job.jobName || row.jobName || row['职位名称']);
+        row['薪资待遇'] = pickCleanSalary(job.salaryDesc || row.salaryDesc, '');
+        row['工作地点'] = cleanStr([row.cityName || job.locationName, row.areaDistrict, row.businessDistrict].filter(Boolean).join('·'));
+        row['工作经验'] = cleanStr(job.experienceName || row.jobExperience);
+        row['学历要求'] = cleanStr(job.degreeName || row.jobDegree);
+        row['职位描述'] = cleanMultiLineStr(job.postDescription);
+        row['技能标签'] = Array.isArray(job.showSkills) ? job.showSkills.map(cleanStr).filter(Boolean).join(',') : cleanStr(job.showSkills);
+        row['公司名称'] = cleanStr(brand.brandName || boss.brandName || row.brandName);
+        row['公司全称'] = cleanStr(brand.customerBrandName || brand.brandName || row.brandName);
+        row['公司行业'] = cleanStr(brand.industryName || row.brandIndustry);
+        row['公司规模'] = cleanStr(brand.scaleName || row.brandScaleName);
+        row['公司福利'] = Array.isArray(brand.labels) ? brand.labels.map(cleanStr).filter(Boolean).join(',') : '';
+        row['HR姓名'] = cleanStr(boss.name || row.bossName);
+        row['HR职位'] = cleanStr(boss.title || row.bossTitle);
+        row['HR活跃度'] = cleanStr(boss.activeTimeDesc || (boss.bossOnline ? '在线' : ''));
+        row['详细完整地址'] = cleanStr(job.address);
+        row['详细地址'] = cleanStr(job.address);
+        row['职位链接'] = `https://www.zhipin.com/job_detail/${jobId}.html`;
+        row.platform = 'boss';
+        row.dataSource = 'boss_scraped_v2';
+        row['平台'] = 'boss';
+        row['数据来源'] = 'boss_scraped_v2';
+        return row;
+    }
+
+    function extractCompanyJobDetailFromDOM(expectedJobId) {
+        const detailBox = document.querySelector('.job-detail-box');
+        if (!detailBox) return null;
+
+        let domJobId = '';
+        const detailLink = detailBox.querySelector('a[href*="/job_detail/"]');
+        if (detailLink) {
+            const m = (detailLink.getAttribute('href') || '').match(/\/job_detail\/([^.?#]+)\.html/);
+            if (m && m[1]) domJobId = m[1];
+        }
+        if (!domJobId) {
+            const kaEl = detailBox.querySelector('a[ka^="popjob_interest_tosign_"], a[ka^="cpc_job_list_chat_"]');
+            const ka = kaEl ? (kaEl.getAttribute('ka') || '') : '';
+            const m = ka.match(/(?:popjob_interest_tosign_|cpc_job_list_chat_)(.+)$/);
+            if (m && m[1]) domJobId = m[1];
+        }
+        if (expectedJobId && domJobId && domJobId !== expectedJobId) return null;
+
+        const jobName = cleanStr(detailBox.querySelector('.job-name, .job-title')?.textContent);
+        const domSalary = cleanStr(detailBox.querySelector('.job-salary, .salary')?.textContent);
+        const tags = Array.from(detailBox.querySelectorAll('.tag-list li')).map(el => cleanStr(el.textContent)).filter(Boolean);
+        const skillTags = Array.from(detailBox.querySelectorAll('.job-label-list li, .job-keyword-list li')).map(el => cleanStr(el.textContent)).filter(Boolean);
+        const descText = extractCleanDescText(detailBox.querySelector('.job-detail-body .desc, .job-sec-text'));
+        const bossName = cleanStr(detailBox.querySelector('.job-boss-info .name')?.childNodes[0]?.textContent);
+        const bossAttr = cleanStr(detailBox.querySelector('.job-boss-info .boss-info-attr')?.textContent);
+        const address = cleanStr(detailBox.querySelector('.job-address-desc, .location-address')?.textContent);
+
+        const baseRow = interceptedListJobs.has(expectedJobId)
+            ? JSON.parse(JSON.stringify(interceptedListJobs.get(expectedJobId)))
+            : {};
+        const compInfo = extractCompanyData();
+        const compName = cleanStr(baseRow.brandName || compInfo.companyName);
+        const compFullName = cleanStr(compInfo.companyFullName || compName);
+        const salary = pickCleanSalary(baseRow.salaryDesc, domSalary);
+
+        const pseudoDetail = {
+            zpData: {
+                jobInfo: {
+                    encryptId: expectedJobId,
+                    jobName: jobName || baseRow.jobName || '',
+                    salaryDesc: salary,
+                    experienceName: tags[1] || baseRow.jobExperience || '',
+                    degreeName: tags[2] || baseRow.jobDegree || '',
+                    locationName: tags[0] || baseRow.cityName || '',
+                    postDescription: descText,
+                    showSkills: skillTags,
+                    address: address
+                },
+                bossInfo: {
+                    name: bossName || baseRow.bossName || '',
+                    title: bossAttr || baseRow.bossTitle || '',
+                    brandName: compName
+                },
+                brandComInfo: {
+                    brandName: compName,
+                    customerBrandName: compFullName,
+                    industryName: baseRow.brandIndustry || compInfo.industry || '',
+                    scaleName: baseRow.brandScaleName || compInfo.scale || ''
+                }
+            }
+        };
+
+        return {
+            ...baseRow,
+            jobId: expectedJobId,
+            platform: 'boss',
+            dataSource: 'boss_scraped_v2',
+            '平台': 'boss',
+            '数据来源': 'boss_scraped_v2',
+            '职位ID': expectedJobId,
+            '职位名称': jobName || baseRow.jobName || '',
+            '薪资待遇': salary,
+            '工作地点': tags[0] || [baseRow.cityName, baseRow.areaDistrict, baseRow.businessDistrict].filter(Boolean).join('·'),
+            '工作经验': tags[1] || baseRow.jobExperience || '',
+            '学历要求': tags[2] || baseRow.jobDegree || '',
+            '职位描述': descText,
+            '技能标签': skillTags.join(','),
+            '公司名称': compName,
+            '公司全称': compFullName,
+            'HR姓名': bossName || baseRow.bossName || '',
+            'HR职位': bossAttr || baseRow.bossTitle || '',
+            '详细完整地址': address,
+            '详细地址': address,
+            '职位链接': `https://www.zhipin.com/job_detail/${expectedJobId}.html`,
+            jobDetail: pseudoDetail,
+            _extracted_from_dom: true
+        };
+    }
+
+    function saveCapturedCompanyJob(jobId, row, cardEl) {
+        const today = new Date();
+        const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+        row['更新时间'] = todayStr;
+        row['抓取时间'] = new Date().toLocaleString();
+
+        capturedJobIds.add(jobId);
+        markCardVisualState(cardEl, 'done');
+
+        // 1. 写入插件本地缓存 boss_scraped_v2
+        try {
+            chrome.storage.local.get(['boss_scraped_v2'], (res) => {
+                if (chrome.runtime && chrome.runtime.lastError) return;
+                const list = Array.isArray(res?.boss_scraped_v2) ? res.boss_scraped_v2 : [];
+                const idx = list.findIndex(item => item && (item.jobId === jobId || item['职位ID'] === jobId));
+                if (idx >= 0) {
+                    row['创建时间'] = list[idx]['创建时间'] || todayStr;
+                    list[idx] = row;
+                } else {
+                    row['创建时间'] = todayStr;
+                    list.push(row);
+                }
+                chrome.storage.local.set({ boss_scraped_v2: list });
+            });
+        } catch (e) {}
+
+        // 2. 双写本地看板 /api/jobs 与 /api/job-details（确保 Job 表和 JobDetail 表均入库）
+        if (typeof JobPilotApi !== 'undefined' && typeof JobPilotApi.fetch === 'function') {
+            Promise.allSettled([
+                JobPilotApi.fetch('/api/jobs', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify([row])
+                }),
+                JobPilotApi.fetch('/api/job-details', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify([row])
+                })
+            ]).then(([jobsRes, detailRes]) => {
+                const ok = (jobsRes.status === 'fulfilled' && jobsRes.value.ok) || (detailRes.status === 'fulfilled' && detailRes.value.ok);
+                showToast(
+                    ok
+                        ? `✅ 已采集并同步: ${row['职位名称'] || jobId} | ${row['薪资待遇'] || ''}`
+                        : `✅ 已存本地缓存: ${row['职位名称'] || jobId}`,
+                    true
+                );
+            }).catch(() => {
+                showToast(`✅ 已存本地缓存: ${row['职位名称'] || jobId}`, true);
+            });
+        } else {
+            showToast(`✅ 已采集: ${row['职位名称'] || jobId}`, true);
+        }
+    }
+
+    function finalizePendingClick(jobId, detailJson = null) {
+        if (!pendingClickCapture || pendingClickCapture.jobId !== jobId) return;
+        const { cardEl } = pendingClickCapture;
+        pendingClickCapture = null;
+        if (pendingClickTimer) {
+            clearTimeout(pendingClickTimer);
+            pendingClickTimer = null;
+        }
+
+        const row = detailJson
+            ? buildRowFromDetailApi(jobId, detailJson)
+            : extractCompanyJobDetailFromDOM(jobId);
+
+        if (row && (row['职位名称'] || row['职位描述'])) {
+            saveCapturedCompanyJob(jobId, row, cardEl);
+        } else {
+            showToast('⚠️ 未能提取到该职位详情，请再点击一次试试', false);
+        }
+    }
+
+    // 监听 boss_interceptor.js 派发的列表与详情接口事件
+    window.addEventListener('__zp_ext_bridge__', (event) => {
+        if (!event || !event.detail) return;
+        try {
+            const payload = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
+            if (!payload || !payload.type) return;
+
+            if (payload.type === 'BOSS_JOB_LIST') {
+                const zpData = (payload.data && (payload.data.zpData || payload.data.data)) || {};
+                const jobList = zpData.jobList || [];
+                jobList.forEach(j => {
+                    if (j && j.encryptJobId) interceptedListJobs.set(String(j.encryptJobId), j);
+                });
+            } else if (payload.type === 'BOSS_JOB_DETAIL') {
+                const data = payload.data || {};
+                const jobInfo = data.jobInfo || data.zpData?.jobInfo || data.data?.jobInfo || {};
+                const jobId = cleanStr(jobInfo.encryptId);
+                if (jobId) {
+                    interceptedDetailJobs.set(jobId, data);
+                    if (pendingClickCapture && pendingClickCapture.jobId === jobId) {
+                        finalizePendingClick(jobId, data);
+                    }
+                }
+            }
+        } catch (e) {}
+    });
+
+    // 捕获阶段监听左侧职位卡片点击：点哪张就采集哪张，并阻止 <a class="job-name"> 跳出当前页
+    document.addEventListener('click', (e) => {
+        if (!clickCaptureEnabled || !isCompanyPage()) return;
+        if (e.target.closest('#__boss_company_scrape_btn__, #__boss_company_click_capture_btn__, .op-btn, .icon-focus')) return;
+
+        const cardEl = e.target.closest('.job-card-box');
+        if (!cardEl) return;
+
+        const jobId = extractJobIdFromCard(cardEl);
+        if (!jobId) return;
+
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest('a[href*="/job_detail/"]')) {
+            e.preventDefault();
+        }
+
+        if (pendingClickTimer) {
+            clearTimeout(pendingClickTimer);
+            pendingClickTimer = null;
+        }
+
+        const token = ++clickCaptureToken;
+        pendingClickCapture = { jobId, cardEl, token };
+        markCardVisualState(cardEl, 'loading');
+
+        // 如果该卡片详情已在拦截缓存中（如首卡或重复点击），短暂等待确认后直接保存
+        const cached = interceptedDetailJobs.get(jobId);
+        if (cached) {
+            pendingClickTimer = setTimeout(() => {
+                if (pendingClickCapture && pendingClickCapture.token === token) {
+                    finalizePendingClick(jobId, cached);
+                }
+            }, 180);
+            return;
+        }
+
+        // 等待 seo/job/detail.json 返回；若未触发新请求（如首卡默认展示）则 1.6s 后兜底提取右侧 DOM
+        pendingClickTimer = setTimeout(() => {
+            if (!pendingClickCapture || pendingClickCapture.token !== token) return;
+            const lateCached = interceptedDetailJobs.get(jobId);
+            finalizePendingClick(jobId, lateCached || null);
+        }, 1600);
+    }, true);
+
+    loadClickCapturePrefsAndIds();
 
     // ==========================================
     // 自动轮询与执行入口
