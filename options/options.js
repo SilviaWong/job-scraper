@@ -211,6 +211,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // AI DOM elements
     const modelSettingsContainer = document.getElementById('model-settings-container');
     const resumeSettingsContainer = document.getElementById('resume-settings-container');
+    const cleanupSettingsContainer = document.getElementById('cleanup-settings-container');
 
     const aiProfileList = document.getElementById('ai-profile-list');
     const btnAddAiProfile = document.getElementById('btn-add-ai-profile');
@@ -602,9 +603,16 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('dashboard-container').style.display = 'none';
         if (modelSettingsContainer) modelSettingsContainer.style.display = 'none';
         if (resumeSettingsContainer) resumeSettingsContainer.style.display = 'none';
+        if (cleanupSettingsContainer) cleanupSettingsContainer.style.display = 'none';
         const qbContainer = document.getElementById('question-bank-container');
         if (qbContainer) qbContainer.style.display = 'none';
         kanbanContainer.style.display = 'none';
+
+        if (currentSource === 'cleanup-settings') {
+            if (cleanupSettingsContainer) cleanupSettingsContainer.style.display = 'block';
+            loadCleanupSettings(true);
+            return;
+        }
 
         if (currentSource === 'question-bank') {
             if (qbContainer) qbContainer.style.display = 'block';
@@ -2562,6 +2570,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // 监听 storage 变化（如果用户在别的页面抓取了新数据，这里自动更新）
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'local') {
+            const changedKeys = Object.keys(changes || {});
+            const cleanupKeys = ['auto_cleanup_config', 'auto_cleanup_state'];
+            const onlyCleanupChanged = changedKeys.length > 0 && changedKeys.every(k => cleanupKeys.includes(k));
+            if (onlyCleanupChanged) {
+                if (currentSource === 'cleanup-settings') {
+                    loadCleanupSettings(false);
+                }
+                return;
+            }
+            if (currentSource === 'cleanup-settings') {
+                return;
+            }
             loadData();
         }
     });
@@ -3416,5 +3436,252 @@ ${text}
             const filtered = companyArray.filter(c => c.companyName.toLowerCase().includes(query));
             renderAccordion(filtered);
         };
+    }
+
+    // ----------------------------------------------------
+    // 本地数据自动清理设置页（纯本地，不访问后端）
+    // ----------------------------------------------------
+    const cleanupEnabledEl = document.getElementById('cleanup-enabled');
+    const cleanupRetentionDaysEl = document.getElementById('cleanup-retention-days');
+    const cleanupProtectFavEl = document.getElementById('cleanup-protect-favorites');
+    const cleanupProtectStatusEl = document.getElementById('cleanup-protect-statuses');
+    const cleanupProtectInterviewEl = document.getElementById('cleanup-protect-interviews');
+    const cleanupCompanyCacheEl = document.getElementById('cleanup-company-cache');
+    const cleanupMissingTsEl = document.getElementById('cleanup-missing-timestamp');
+    const cleanupStatusBadgeEl = document.getElementById('cleanup-status-badge');
+    const cleanupLastRunEl = document.getElementById('cleanup-last-run');
+    const cleanupNextRunEl = document.getElementById('cleanup-next-run');
+    const cleanupLastSummaryEl = document.getElementById('cleanup-last-summary');
+    const cleanupPreviewPanelEl = document.getElementById('cleanup-preview-panel');
+    const cleanupHistoryListEl = document.getElementById('cleanup-history-list');
+    const btnSaveCleanup = document.getElementById('btn-save-cleanup-settings');
+    const btnPreviewCleanup = document.getElementById('btn-preview-cleanup');
+    const btnRunCleanupNow = document.getElementById('btn-run-cleanup-now');
+
+    function formatCleanupTime(isoStr) {
+        if (!isoStr) return '';
+        const ms = Date.parse(isoStr);
+        if (!Number.isFinite(ms)) return String(isoStr);
+        return new Date(ms).toLocaleString();
+    }
+
+    function updatePresetButtonStyles(days) {
+        const d = parseInt(days, 10);
+        document.querySelectorAll('.cleanup-preset-btn').forEach(btn => {
+            const btnDays = parseInt(btn.getAttribute('data-days'), 10);
+            if (btnDays === d) {
+                btn.style.background = '#2563eb';
+                btn.style.color = '#ffffff';
+                btn.style.borderColor = '#2563eb';
+            } else {
+                btn.style.background = '#ffffff';
+                btn.style.color = '#334155';
+                btn.style.borderColor = '#cbd5e1';
+            }
+        });
+    }
+
+    function readCleanupFormConfig() {
+        const rawDays = parseInt(cleanupRetentionDaysEl?.value, 10);
+        const retentionDays = Number.isFinite(rawDays) ? Math.max(1, Math.min(3650, rawDays)) : 30;
+        if (cleanupRetentionDaysEl) cleanupRetentionDaysEl.value = String(retentionDays);
+        return {
+            enabled: Boolean(cleanupEnabledEl?.checked),
+            retentionDays,
+            checkIntervalHours: 24,
+            protectFavorites: Boolean(cleanupProtectFavEl?.checked),
+            protectStatuses: Boolean(cleanupProtectStatusEl?.checked),
+            protectInterviews: Boolean(cleanupProtectInterviewEl?.checked),
+            cleanCompanyCache: Boolean(cleanupCompanyCacheEl?.checked),
+            cleanMissingTimestamp: Boolean(cleanupMissingTsEl?.checked)
+        };
+    }
+
+    function applyCleanupConfigToForm(config) {
+        if (!config) return;
+        if (cleanupEnabledEl) cleanupEnabledEl.checked = Boolean(config.enabled);
+        if (cleanupRetentionDaysEl) cleanupRetentionDaysEl.value = String(config.retentionDays || 30);
+        if (cleanupProtectFavEl) cleanupProtectFavEl.checked = config.protectFavorites !== false;
+        if (cleanupProtectStatusEl) cleanupProtectStatusEl.checked = config.protectStatuses !== false;
+        if (cleanupProtectInterviewEl) cleanupProtectInterviewEl.checked = config.protectInterviews !== false;
+        if (cleanupCompanyCacheEl) cleanupCompanyCacheEl.checked = Boolean(config.cleanCompanyCache);
+        if (cleanupMissingTsEl) cleanupMissingTsEl.checked = Boolean(config.cleanMissingTimestamp);
+        updatePresetButtonStyles(config.retentionDays || 30);
+    }
+
+    function renderCleanupStatus(config, state) {
+        if (cleanupStatusBadgeEl) {
+            if (config && config.enabled) {
+                cleanupStatusBadgeEl.textContent = `已开启 · 保留 ${config.retentionDays || 30} 天`;
+                cleanupStatusBadgeEl.className = 'native-tag success';
+            } else {
+                cleanupStatusBadgeEl.textContent = '已关闭';
+                cleanupStatusBadgeEl.className = 'native-tag';
+            }
+        }
+        if (cleanupLastRunEl) {
+            cleanupLastRunEl.textContent = (state && state.lastRunAt) ? formatCleanupTime(state.lastRunAt) : '尚未执行';
+        }
+        if (cleanupNextRunEl) {
+            cleanupNextRunEl.textContent = (config && config.enabled && state && state.nextRunAt)
+                ? formatCleanupTime(state.nextRunAt)
+                : '未调度';
+        }
+        if (cleanupLastSummaryEl) {
+            cleanupLastSummaryEl.textContent = (state && state.lastResultSummary) ? state.lastResultSummary : '尚未执行过清理';
+        }
+        if (cleanupHistoryListEl) {
+            const history = (state && Array.isArray(state.history)) ? state.history : [];
+            if (history.length === 0) {
+                cleanupHistoryListEl.innerHTML = '<div style="color: #94a3b8;">暂无清理记录</div>';
+            } else {
+                cleanupHistoryListEl.innerHTML = history.map(item => {
+                    const triggerLabel = item.trigger === 'manual' ? '手动' : '定时';
+                    const triggerClass = item.trigger === 'manual' ? 'primary' : 'success';
+                    return `
+                        <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid #f1f5f9;">
+                            <div style="flex: 1;">
+                                <span class="native-tag ${triggerClass}" style="margin-right: 6px;">${triggerLabel}</span>
+                                <span style="color: #1e293b;">${SafeDom.escapeHtml(item.summary || '')}</span>
+                            </div>
+                            <span style="white-space: nowrap; color: #94a3b8; font-size: 12px;">${SafeDom.escapeHtml(formatCleanupTime(item.at))}</span>
+                        </div>
+                    `;
+                }).join('');
+            }
+        }
+    }
+
+    function renderCleanupPreview(plan) {
+        if (!cleanupPreviewPanelEl || !plan) return;
+        const s = plan.summary || {};
+        const cutoffStr = formatCleanupTime(plan.cutoffIso);
+        const rows = (plan.platforms || []).map(p => `
+            <tr>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a;">${SafeDom.escapeHtml(p.label)}</td>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a; text-align: right;">${p.listScanned}</td>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a; text-align: right; color: ${p.listDeleted > 0 ? '#dc2626' : '#475569'}; font-weight: ${p.listDeleted > 0 ? '600' : '400'};">${p.listDeleted}</td>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a; text-align: right;">${p.detailDeleted + p.enrichmentDeleted}</td>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a; text-align: right;">${p.listProtected}</td>
+                <td style="padding: 6px 8px; border-bottom: 1px solid #fde68a; text-align: right;">${p.missingKept}</td>
+            </tr>
+        `).join('');
+
+        cleanupPreviewPanelEl.innerHTML = `
+            <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">预览结果（早于 ${SafeDom.escapeHtml(cutoffStr)} 视为过期）</div>
+            <div style="display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px;">
+                <span>共检查：<strong>${s.totalScanned || 0}</strong></span>
+                <span style="color: #dc2626;">预计删除职位：<strong>${s.totalDeleted || 0}</strong></span>
+                <span>详情缓存：<strong>${s.totalDetailsDeleted || 0}</strong></span>
+                <span>增强缓存：<strong>${s.totalEnrichmentDeleted || 0}</strong></span>
+                <span>公司缓存：<strong>${s.totalCompanyDeleted || 0}</strong></span>
+                <span style="color: #059669;">受保护保留：<strong>${s.totalProtected || 0}</strong></span>
+                <span>无时间保留：<strong>${s.totalMissingTimestampKept || 0}</strong></span>
+                <span>IndexedDB 同步删除：<strong>${plan.deletedDbCount || 0}</strong></span>
+            </div>
+            <table style="width: 100%; border-collapse: collapse; background: rgba(255,255,255,0.65); border-radius: 6px; overflow: hidden; font-size: 12px;">
+                <thead>
+                    <tr style="background: rgba(251, 191, 36, 0.25);">
+                        <th style="padding: 6px 8px; text-align: left;">平台</th>
+                        <th style="padding: 6px 8px; text-align: right;">检查数</th>
+                        <th style="padding: 6px 8px; text-align: right;">删除职位</th>
+                        <th style="padding: 6px 8px; text-align: right;">删除详情/增强</th>
+                        <th style="padding: 6px 8px; text-align: right;">受保护</th>
+                        <th style="padding: 6px 8px; text-align: right;">无时间保留</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
+        cleanupPreviewPanelEl.style.display = 'block';
+    }
+
+    function loadCleanupSettings(updateForm = true) {
+        if (!cleanupSettingsContainer) return;
+        chrome.runtime.sendMessage({ action: 'AUTO_CLEANUP_GET_STATE' }, (resp) => {
+            if (chrome.runtime.lastError || !resp || !resp.success) {
+                return;
+            }
+            if (updateForm) applyCleanupConfigToForm(resp.config);
+            renderCleanupStatus(resp.config, resp.state);
+        });
+    }
+
+    document.querySelectorAll('.cleanup-preset-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const days = btn.getAttribute('data-days');
+            if (cleanupRetentionDaysEl) cleanupRetentionDaysEl.value = days;
+            updatePresetButtonStyles(days);
+        });
+    });
+
+    if (cleanupRetentionDaysEl) {
+        cleanupRetentionDaysEl.addEventListener('input', () => {
+            updatePresetButtonStyles(cleanupRetentionDaysEl.value);
+        });
+    }
+
+    if (btnSaveCleanup) {
+        btnSaveCleanup.addEventListener('click', () => {
+            const cfg = readCleanupFormConfig();
+            btnSaveCleanup.disabled = true;
+            chrome.runtime.sendMessage({ action: 'AUTO_CLEANUP_UPDATE_CONFIG', payload: cfg }, (resp) => {
+                btnSaveCleanup.disabled = false;
+                if (chrome.runtime.lastError || !resp || !resp.success) {
+                    showStatus('保存自动清理设置失败：' + (resp?.error || chrome.runtime.lastError?.message || '未知错误'), 'error');
+                    return;
+                }
+                applyCleanupConfigToForm(resp.config);
+                renderCleanupStatus(resp.config, resp.state);
+                showStatus(resp.config.enabled ? `已启用自动清理（保留 ${resp.config.retentionDays} 天）` : '已保存设置（自动清理已关闭）', 'success');
+            });
+        });
+    }
+
+    if (btnPreviewCleanup) {
+        btnPreviewCleanup.addEventListener('click', () => {
+            const cfg = readCleanupFormConfig();
+            btnPreviewCleanup.disabled = true;
+            btnPreviewCleanup.textContent = '预览计算中...';
+            chrome.runtime.sendMessage({ action: 'AUTO_CLEANUP_PREVIEW', payload: cfg }, (resp) => {
+                btnPreviewCleanup.disabled = false;
+                btnPreviewCleanup.textContent = '🔍 预览待清理数据';
+                if (chrome.runtime.lastError || !resp || !resp.success) {
+                    showStatus('预览失败：' + (resp?.error || chrome.runtime.lastError?.message || '未知错误'), 'error');
+                    return;
+                }
+                renderCleanupPreview(resp.plan);
+            });
+        });
+    }
+
+    if (btnRunCleanupNow) {
+        btnRunCleanupNow.addEventListener('click', () => {
+            const cfg = readCleanupFormConfig();
+            const msg = `确定要立即按当前规则清理浏览器本地过期数据吗？\n\n` +
+                `• 保留最近 ${cfg.retentionDays} 天的数据\n` +
+                `• 保护收藏：${cfg.protectFavorites ? '是' : '否'} | 保护投递状态：${cfg.protectStatuses ? '是' : '否'} | 保护面试：${cfg.protectInterviews ? '是' : '否'}\n` +
+                `• 清理公司缓存：${cfg.cleanCompanyCache ? '是' : '否'} | 清理无时间记录：${cfg.cleanMissingTimestamp ? '是' : '否'}\n\n` +
+                `注：仅清理浏览器本地数据，不会同步或影响后端项目，操作不可逆。`;
+            if (!confirm(msg)) return;
+
+            btnRunCleanupNow.disabled = true;
+            btnRunCleanupNow.textContent = '清理执行中...';
+            chrome.runtime.sendMessage({ action: 'AUTO_CLEANUP_RUN_NOW', payload: cfg }, (resp) => {
+                btnRunCleanupNow.disabled = false;
+                btnRunCleanupNow.textContent = '🧹 立即执行清理';
+                if (chrome.runtime.lastError || !resp || !resp.success) {
+                    showStatus('执行清理失败：' + (resp?.error || chrome.runtime.lastError?.message || '未知错误'), 'error');
+                    return;
+                }
+                if (resp.skipped) {
+                    showStatus(resp.message || '当前暂未执行清理', 'info');
+                } else {
+                    showStatus(resp.message || '清理完成', 'success');
+                }
+                renderCleanupStatus(resp.config, resp.state);
+                if (resp.plan) renderCleanupPreview(resp.plan);
+            });
+        });
     }
 });

@@ -212,6 +212,33 @@
         }
     }
 
+    // 按 ID 批量删除职位记录
+    async function deleteJobsByIds(ids) {
+        if (!Array.isArray(ids) || ids.length === 0) return 0;
+        try {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(['jobs'], 'readwrite');
+                const store = tx.objectStore('jobs');
+                let count = 0;
+
+                ids.forEach((rawId) => {
+                    const id = String(rawId || '').trim();
+                    if (id) {
+                        store.delete(id);
+                        count++;
+                    }
+                });
+
+                tx.oncomplete = () => resolve(count);
+                tx.onerror = (e) => reject(e.target.error);
+            });
+        } catch (e) {
+            console.warn('[JobStorage] deleteJobsByIds 失败:', e);
+            return 0;
+        }
+    }
+
     // 清空数据库
     async function clearDatabase() {
         try {
@@ -236,6 +263,7 @@
         bulkPutJobs,
         syncFromChromeStorage,
         searchJobs,
+        deleteJobsByIds,
         clearDatabase
     };
 });

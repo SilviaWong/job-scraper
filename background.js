@@ -1,3 +1,9 @@
+try {
+  importScripts('utils/cleanup.js', 'utils/storage.js');
+} catch (e) {
+  console.warn('[JobScraper] importScripts 加载本地清理/存储模块失败:', e);
+}
+
 // ==========================================
 // MV3 会话级状态管理 (chrome.storage.session 持久化，防止 Service Worker 休眠丢状态)
 // ==========================================
@@ -660,6 +666,32 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  // ----------- 本地过期职位数据定期清理（纯本地，不访问后端） -----------
+  if (request.action === 'AUTO_CLEANUP_GET_STATE') {
+    getAutoCleanupFullState()
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CLEANUP_UPDATE_CONFIG') {
+    updateAutoCleanupConfig(request.payload || {})
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CLEANUP_PREVIEW') {
+    previewAutoCleanup(request.payload || null)
+      .then((plan) => sendResponse({ success: true, plan }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+  if (request.action === 'AUTO_CLEANUP_RUN_NOW') {
+    runAutoCleanup(true, request.payload || null)
+      .then((res) => sendResponse({ success: true, ...res }))
+      .catch((err) => sendResponse({ success: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+
   // ----------- Boss 直聘：chrome.debugger 硬件级原生点击 (isTrusted: true) -----------
   if (request.action === 'BOSS_DEBUGGER_CLICK') {
     const tabId = sender.tab ? sender.tab.id : null;
@@ -1214,18 +1246,289 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === AUTO_CYCLE_ALARM_NAME) {
       runAutoCycleTick(false).catch((err) => console.error('[JobScraper] 定时循环执行失败:', err));
+    } else if (typeof JobCleanup !== 'undefined' && alarm && alarm.name === JobCleanup.CLEANUP_ALARM_NAME) {
+      runAutoCleanup(false).catch((err) => console.error('[JobScraper] 定时清理执行失败:', err));
     }
   });
+}
+
+// ==========================================
+// 本地过期职位数据定期清理调度器 (chrome.alarms，纯本地不访问后端)
+// ==========================================
+let isAutoCleanupRunningNow = false;
+
+async function getAutoCleanupConfig() {
+  if (typeof JobCleanup === 'undefined') {
+    return {
+      enabled: false,
+      retentionDays: 30,
+      checkIntervalHours: 24,
+      protectFavorites: true,
+      protectStatuses: true,
+      protectInterviews: true,
+      cleanCompanyCache: false,
+      cleanMissingTimestamp: false
+    };
+  }
+  try {
+    const res = await chrome.storage.local.get([JobCleanup.CLEANUP_CONFIG_KEY]);
+    return JobCleanup.normalizeConfig(res && res[JobCleanup.CLEANUP_CONFIG_KEY]);
+  } catch (e) {
+    return JobCleanup.normalizeConfig({});
+  }
+}
+
+async function getAutoCleanupState() {
+  const defaults = typeof JobCleanup !== 'undefined'
+    ? JobCleanup.createDefaultState()
+    : { lastRunAt: null, lastCheckAt: null, lastResultSummary: '尚未执行过清理', nextRunAt: null, history: [] };
+  if (typeof JobCleanup === 'undefined') return defaults;
+  try {
+    const res = await chrome.storage.local.get([JobCleanup.CLEANUP_STATE_KEY]);
+    const saved = (res && res[JobCleanup.CLEANUP_STATE_KEY] && typeof res[JobCleanup.CLEANUP_STATE_KEY] === 'object')
+      ? res[JobCleanup.CLEANUP_STATE_KEY]
+      : {};
+    return {
+      ...defaults,
+      ...saved,
+      history: Array.isArray(saved.history) ? saved.history : []
+    };
+  } catch (e) {
+    return defaults;
+  }
+}
+
+async function saveAutoCleanupState(state) {
+  if (typeof JobCleanup === 'undefined') return;
+  try {
+    await chrome.storage.local.set({ [JobCleanup.CLEANUP_STATE_KEY]: state });
+  } catch (e) {}
+}
+
+async function getAutoCleanupFullState() {
+  const [config, state] = await Promise.all([getAutoCleanupConfig(), getAutoCleanupState()]);
+  let alarmScheduledTime = null;
+  if (chrome.alarms && chrome.alarms.get && typeof JobCleanup !== 'undefined') {
+    try {
+      const alarm = await chrome.alarms.get(JobCleanup.CLEANUP_ALARM_NAME);
+      if (alarm && alarm.scheduledTime) {
+        alarmScheduledTime = new Date(alarm.scheduledTime).toISOString();
+      }
+    } catch (e) {}
+  }
+  return {
+    config,
+    state: {
+      ...state,
+      nextRunAt: alarmScheduledTime || (config.enabled ? state.nextRunAt : null)
+    }
+  };
+}
+
+async function syncAutoCleanupAlarm(config, delayOverrideMinutes = null) {
+  if (!chrome.alarms || typeof JobCleanup === 'undefined') return null;
+  try {
+    await chrome.alarms.clear(JobCleanup.CLEANUP_ALARM_NAME);
+    if (config && config.enabled) {
+      const periodInMinutes = Math.max(60, (Number(config.checkIntervalHours) || 24) * 60);
+      const delayInMinutes = delayOverrideMinutes !== null ? delayOverrideMinutes : periodInMinutes;
+      chrome.alarms.create(JobCleanup.CLEANUP_ALARM_NAME, {
+        delayInMinutes,
+        periodInMinutes
+      });
+      return new Date(Date.now() + delayInMinutes * 60 * 1000).toISOString();
+    }
+    return null;
+  } catch (e) {
+    console.warn('[JobScraper] 同步自动清理闹钟失败:', e);
+    return null;
+  }
+}
+
+async function updateAutoCleanupConfig(patch) {
+  const current = await getAutoCleanupConfig();
+  const next = JobCleanup.normalizeConfig({ ...current, ...(patch || {}) });
+  await chrome.storage.local.set({ [JobCleanup.CLEANUP_CONFIG_KEY]: next });
+  const nextRunAt = await syncAutoCleanupAlarm(next);
+  const state = await getAutoCleanupState();
+  state.nextRunAt = nextRunAt;
+  await saveAutoCleanupState(state);
+  return { config: next, state };
+}
+
+async function previewAutoCleanup(configOverride = null) {
+  if (typeof JobCleanup === 'undefined') {
+    throw new Error('清理模块未加载');
+  }
+  const baseConfig = await getAutoCleanupConfig();
+  const effectiveConfig = configOverride
+    ? JobCleanup.normalizeConfig({ ...baseConfig, ...configOverride })
+    : baseConfig;
+  const keys = JobCleanup.getAllCleanupReadKeys();
+  const storageData = await chrome.storage.local.get(keys);
+  const plan = JobCleanup.planCleanup(storageData, effectiveConfig, Date.now());
+  return {
+    config: plan.config,
+    cutoffIso: plan.cutoffIso,
+    hasChanges: plan.hasChanges,
+    summary: plan.summary,
+    platforms: plan.platforms,
+    deletedDbCount: plan.deletedDbIds.length,
+    summaryText: JobCleanup.formatCleanupSummary(plan)
+  };
+}
+
+function sendCleanupNotification(title, message) {
+  if (!chrome.notifications || !chrome.notifications.create) return;
+  try {
+    chrome.notifications.create(`cleanup_${Date.now()}`, {
+      type: 'basic',
+      iconUrl: 'icons/icon128.png',
+      title,
+      message
+    });
+  } catch (e) {}
+}
+
+async function runAutoCleanup(manualTrigger = false, configOverride = null) {
+  if (typeof JobCleanup === 'undefined') {
+    throw new Error('清理模块未加载');
+  }
+  if (isAutoCleanupRunningNow) {
+    const full = await getAutoCleanupFullState();
+    return { ...full, skipped: 'busy', message: '正在执行清理任务，请稍候' };
+  }
+
+  isAutoCleanupRunningNow = true;
+  try {
+    const baseConfig = await getAutoCleanupConfig();
+    const config = configOverride
+      ? JobCleanup.normalizeConfig({ ...baseConfig, ...configOverride })
+      : baseConfig;
+    const state = await getAutoCleanupState();
+
+    if (!manualTrigger && !config.enabled) {
+      return { config, state, skipped: 'disabled' };
+    }
+
+    // 安全护栏：检测保鲜轮询或平台抓取是否进行中
+    if (isAutoCycleRunningNow) {
+      state.lastCheckAt = new Date().toISOString();
+      state.lastResultSummary = '检测到保鲜轮询正在运行，已自动延后清理';
+      if (!manualTrigger && config.enabled) {
+        state.nextRunAt = await syncAutoCleanupAlarm(config, 30);
+      }
+      await saveAutoCleanupState(state);
+      return { config, state, skipped: 'auto_cycle_running', message: state.lastResultSummary };
+    }
+
+    const lockData = await chrome.storage.local.get(JobCleanup.SCRAPING_LOCK_KEYS);
+    if (JobCleanup.isAnyScrapingActive(lockData)) {
+      state.lastCheckAt = new Date().toISOString();
+      state.lastResultSummary = '检测到平台正在抓取数据，已自动延后清理';
+      if (!manualTrigger && config.enabled) {
+        state.nextRunAt = await syncAutoCleanupAlarm(config, 30);
+      }
+      await saveAutoCleanupState(state);
+      return { config, state, skipped: 'scraping_active', message: state.lastResultSummary };
+    }
+
+    // 纯本地读取与计算，绝不调用后端 API
+    const keys = JobCleanup.getAllCleanupReadKeys();
+    const storageData = await chrome.storage.local.get(keys);
+    const plan = JobCleanup.planCleanup(storageData, config, Date.now());
+    const nowIso = new Date().toISOString();
+    const summaryText = JobCleanup.formatCleanupSummary(plan);
+
+    if (plan.hasChanges) {
+      if (Object.keys(plan.updates).length > 0) {
+        await chrome.storage.local.set(plan.updates);
+      }
+      if (plan.deletedDbIds.length > 0 && typeof JobStorage !== 'undefined' && typeof JobStorage.deleteJobsByIds === 'function') {
+        await JobStorage.deleteJobsByIds(plan.deletedDbIds).catch((err) => {
+          console.warn('[JobScraper] 同步清理 IndexedDB 失败:', err);
+        });
+      }
+    }
+
+    const totalRemovedItems =
+      plan.summary.totalDeleted +
+      plan.summary.totalDetailsDeleted +
+      plan.summary.totalEnrichmentDeleted +
+      plan.summary.totalCompanyDeleted;
+
+    state.lastCheckAt = nowIso;
+    state.lastRunAt = nowIso;
+    state.lastResultSummary = summaryText;
+    if (config.enabled) {
+      state.nextRunAt = await syncAutoCleanupAlarm(config);
+    }
+
+    const historyEntry = {
+      at: nowIso,
+      trigger: manualTrigger ? 'manual' : 'scheduled',
+      summary: summaryText,
+      retentionDays: config.retentionDays,
+      totalScanned: plan.summary.totalScanned,
+      totalDeleted: plan.summary.totalDeleted,
+      totalDetailsDeleted: plan.summary.totalDetailsDeleted,
+      totalEnrichmentDeleted: plan.summary.totalEnrichmentDeleted,
+      totalCompanyDeleted: plan.summary.totalCompanyDeleted,
+      totalProtected: plan.summary.totalProtected,
+      platforms: plan.platforms
+        .filter((p) => p.listDeleted > 0 || p.detailDeleted > 0 || p.enrichmentDeleted > 0)
+        .map((p) => ({ label: p.label, listDeleted: p.listDeleted, detailDeleted: p.detailDeleted, enrichmentDeleted: p.enrichmentDeleted }))
+    };
+    state.history = [historyEntry, ...(state.history || [])].slice(0, JobCleanup.MAX_HISTORY_ENTRIES);
+    await saveAutoCleanupState(state);
+
+    if (totalRemovedItems > 0) {
+      sendCleanupNotification('🧹 本地过期职位已自动清理', summaryText);
+    }
+
+    return {
+      config,
+      state,
+      plan: {
+        config: plan.config,
+        cutoffIso: plan.cutoffIso,
+        hasChanges: plan.hasChanges,
+        summary: plan.summary,
+        platforms: plan.platforms,
+        deletedDbCount: plan.deletedDbIds.length,
+        summaryText
+      },
+      message: summaryText
+    };
+  } finally {
+    isAutoCleanupRunningNow = false;
+  }
+}
+
+async function checkAndCatchUpAutoCleanup() {
+  if (typeof JobCleanup === 'undefined') return;
+  const config = await getAutoCleanupConfig();
+  await syncAutoCleanupAlarm(config);
+  if (!config.enabled) return;
+
+  const state = await getAutoCleanupState();
+  const intervalMs = (Number(config.checkIntervalHours) || 24) * 60 * 60 * 1000;
+  const lastCheckMs = state.lastCheckAt ? Date.parse(state.lastCheckAt) : 0;
+  if (!lastCheckMs || (Date.now() - lastCheckMs) >= intervalMs) {
+    await runAutoCleanup(false);
+  }
 }
 
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     getAutoCycleConfig().then(syncAutoCycleAlarm).catch(() => {});
+    checkAndCatchUpAutoCleanup().catch((err) => console.error('[JobScraper] 启动补检查清理失败:', err));
   });
 }
 
 if (chrome.runtime && chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     getAutoCycleConfig().then(syncAutoCycleAlarm).catch(() => {});
+    getAutoCleanupConfig().then((cfg) => syncAutoCleanupAlarm(cfg)).catch(() => {});
   });
 }
