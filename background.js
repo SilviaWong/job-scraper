@@ -132,8 +132,35 @@ async function ensureDebuggerAttached(tabId) {
   const map = await getSessionMap('attached_debugger_tabs');
   if (map[String(tabId)]) return true;
   await chrome.debugger.attach({ tabId }, '1.3');
-  map[String(tabId)] = { lastX: 260, lastY: 240 };
+  map[String(tabId)] = { lastX: 260, lastY: 240, focusEmulated: false };
   await setSessionMap('attached_debugger_tabs', map);
+  return true;
+}
+
+async function setFocusEmulation(tabId, enabled) {
+  const shouldEnable = Boolean(enabled);
+  const key = String(tabId);
+  if (shouldEnable) {
+    await ensureDebuggerAttached(tabId);
+    const map = await getSessionMap('attached_debugger_tabs');
+    if (map[key] && map[key].focusEmulated) return true;
+    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    const latest = await getSessionMap('attached_debugger_tabs');
+    latest[key] = { ...(latest[key] || { lastX: 260, lastY: 240 }), focusEmulated: true };
+    await setSessionMap('attached_debugger_tabs', latest);
+    return true;
+  }
+
+  const map = await getSessionMap('attached_debugger_tabs');
+  if (!map[key]) return true;
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: false });
+  } catch (e) {}
+  const latest = await getSessionMap('attached_debugger_tabs');
+  if (latest[key]) {
+    latest[key] = { ...latest[key], focusEmulated: false };
+    await setSessionMap('attached_debugger_tabs', latest);
+  }
   return true;
 }
 
@@ -730,6 +757,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === 'BOSS_DEBUGGER_FOCUS_EMULATION') {
+    const tabId = sender.tab ? sender.tab.id : null;
+    if (!tabId) {
+      sendResponse({ success: false, error: '无效的标签页' });
+      return false;
+    }
+    setFocusEmulation(tabId, request.enabled !== false)
+      .then(() => sendResponse({ success: true }))
+      .catch(async (err) => {
+        const map = await getSessionMap('attached_debugger_tabs');
+        delete map[String(tabId)];
+        await setSessionMap('attached_debugger_tabs', map);
+        sendResponse({ success: false, error: err && err.message ? err.message : String(err) });
+      });
+    return true;
+  }
+
   if (request.action === 'BOSS_DEBUGGER_DETACH') {
     const tabId = sender.tab ? sender.tab.id : null;
     if (tabId) {
@@ -737,6 +781,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (map[String(tabId)]) {
           delete map[String(tabId)];
           await setSessionMap('attached_debugger_tabs', map);
+          await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
           await chrome.debugger.detach({ tabId }).catch(() => {});
         }
       }).catch(() => {});

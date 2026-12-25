@@ -31,6 +31,8 @@
     let scrollSessionHasNewJobs = false;
     let lastJobListHasMore = null;
     let lastJobListInterceptedTime = 0;
+    let isPausedForVisibility = false;
+    let visibilityResumeToken = 0;
 
     function getSafetyProfile() {
         if (safetyMode === 'normal') {
@@ -45,6 +47,17 @@
             deepMin: 25, deepMax: 35, deepMsMin: 150000, deepMsMax: 240000,
             delayMin: 5000, delayMax: 9500
         };
+    }
+
+    function setFocusEmulation(enabled) {
+        try {
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                chrome.runtime.sendMessage({
+                    action: 'BOSS_DEBUGGER_FOCUS_EMULATION',
+                    enabled: Boolean(enabled)
+                }).catch(() => {});
+            }
+        } catch (e) {}
     }
 
     function detachNativeDebugger() {
@@ -294,6 +307,7 @@
         if (!isRunning && !isWaitingForDetail) return;
         isRunning = false;
         isWaitingForDetail = false;
+        isPausedForVisibility = false;
         currentProcessingJobId = null;
         currentStepToken++;
         clearAllTimers();
@@ -315,6 +329,7 @@
                 useNativeClick = request.useNativeClick !== false;
                 safetyMode = request.safetyMode === 'normal' ? 'normal' : 'safe';
                 if (!isRunning) {
+                    isPausedForVisibility = false;
                     if (!isSkipScraped) {
                         sessionProcessedIds.clear();
                     }
@@ -324,12 +339,16 @@
                     jobsScrapedSinceRest = 0;
                     nextRestLimit = getRandomInt(profile.restMin, profile.restMax);
                     loadCache(() => {
+                        if (useNativeClick) {
+                            setFocusEmulation(true);
+                        }
                         startScraping();
                     });
                 }
             } else if (request.action === 'boss_stop') {
                 isRunning = false;
                 isWaitingForDetail = false;
+                isPausedForVisibility = false;
                 currentProcessingJobId = null;
                 currentStepToken++;
                 clearAllTimers();
@@ -1089,7 +1108,7 @@
         });
     }
 
-    // 降级方案：缓动动画修改 scrollTop（逐帧推进，触发的是真实 scroll 事件）
+    // 降级方案：缓动动画修改 scrollTop（逐帧推进，触发的是真实 scroll 事件；后台/遮挡时加超时兜底避免卡死）
     function animateScrollBy(el, delta, duration, session) {
         return new Promise(resolve => {
             const start = el.scrollTop;
@@ -1097,14 +1116,35 @@
             const target = Math.max(0, Math.min(maxTop, start + delta));
             const dist = target - start;
             if (Math.abs(dist) < 1) return resolve();
+
+            if (document.hidden) {
+                if (isReadSessionAlive(session) && el.isConnected) {
+                    el.scrollTop = target;
+                }
+                return resolve();
+            }
+
+            let settled = false;
+            const finish = (snapToTarget) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallbackTimer);
+                if (snapToTarget && isReadSessionAlive(session) && el.isConnected) {
+                    el.scrollTop = target;
+                }
+                resolve();
+            };
+
+            const fallbackTimer = setTimeout(() => finish(true), duration + 300);
             const t0 = performance.now();
             const step = (now) => {
-                if (!isReadSessionAlive(session) || !el.isConnected) return resolve();
+                if (settled) return;
+                if (!isReadSessionAlive(session) || !el.isConnected) return finish(false);
                 const p = Math.min(1, (now - t0) / duration);
                 const eased = 1 - Math.pow(1 - p, 3); // easeOutCubic，接近滚轮惯性
                 el.scrollTop = start + dist * eased;
                 if (p < 1) requestAnimationFrame(step);
-                else resolve();
+                else finish(false);
             };
             requestAnimationFrame(step);
         });
@@ -1816,8 +1856,44 @@
         waitTimer = setTimeout(proceedAfterDelay, delay);
     }
 
+    function dispatchSyntheticScroll() {
+        try {
+            window.dispatchEvent(new Event('scroll'));
+        } catch (e) {}
+    }
+
+    if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && isRunning && isPausedForVisibility) {
+                isPausedForVisibility = false;
+                const resumeToken = ++visibilityResumeToken;
+                notifyPopupStatus('页面已恢复可见，即将自动继续下拉抓取...');
+                showToast('▶️ 已切回 Boss 页面，自动继续下拉加载职位！', 3000, '#10b981');
+                waitTimer = setTimeout(() => {
+                    if (isRunning && !document.hidden && resumeToken === visibilityResumeToken) {
+                        loadMoreByScroll();
+                    }
+                }, getRandomInt(600, 1100));
+            }
+        });
+    }
+
+    function pauseForHiddenVisibility() {
+        if (isPausedForVisibility) return;
+        isPausedForVisibility = true;
+        currentStepToken++;
+        clearAllTimers();
+        notifyPopupStatus('页面在后台/被遮挡，已暂停下拉，切回 Boss 窗口后自动继续');
+        showToast('⏸ 页面被遮挡或切到后台，已暂停下拉以防误停，切回 Boss 窗口后将自动继续！', 6000, '#f59e0b');
+    }
+
     function loadMoreByScroll() {
         if (!isRunning) return;
+        if (document.hidden) {
+            pauseForHiddenVisibility();
+            return;
+        }
+        isPausedForVisibility = false;
         clearAllTimers();
         isWaitingForDetail = false;
         currentProcessingJobId = null;
@@ -1827,6 +1903,11 @@
         notifyPopupStatus(`正在拟人滚动加载新职位...`);
 
         let tries = 0;
+        let bottomTries = 0;
+        let stalledScrollCount = 0;
+        let useInstantFallback = false;
+        let hasScrolledOnce = false;
+        let lastScrollY = window.scrollY;
         let duplicateBatchCount = 0;
         let lastDomCardCount = document.querySelectorAll('.card-area, .job-card-wrap').length;
         scrollSessionInterceptedCount = 0;
@@ -1838,21 +1919,54 @@
                 return;
             }
 
+            // 0. 后台/窗口遮挡检测：不累加 tries、不误判结束，等待切回可见自动恢复
+            if (document.hidden) {
+                pauseForHiddenVisibility();
+                return;
+            }
+
             const riskReason = detectRiskControlDOM();
             if (riskReason) {
                 triggerRiskControlCircuitBreaker(riskReason);
                 return;
             }
 
-            tries++;
+            // 检查上一次滚动是否真实推动了 scrollY，未推进则切换为 instant 兜底
+            const currentY = window.scrollY;
+            const isBottomNow = (window.innerHeight + currentY) >= (document.documentElement.scrollHeight - 150);
+            if (hasScrolledOnce && !isBottomNow) {
+                if (Math.abs(currentY - lastScrollY) < 4) {
+                    stalledScrollCount++;
+                    useInstantFallback = true;
+                } else {
+                    stalledScrollCount = 0;
+                    useInstantFallback = false;
+                }
+            } else if (isBottomNow) {
+                stalledScrollCount = 0;
+            }
 
-            // 1. 拟人化随机滚动步长与偶发微幅回滚
-            if (Math.random() < 0.15 && window.scrollY > 300) {
-                window.scrollBy({ top: -getRandomInt(40, 95), behavior: 'smooth' });
+            tries++;
+            lastScrollY = currentY;
+            hasScrolledOnce = true;
+
+            // 1. 拟人化随机滚动步长；平滑滚动受阻时降级为 instant 滚动并主动派发 scroll 事件
+            const scrollBehavior = useInstantFallback ? 'instant' : 'smooth';
+            if (useInstantFallback) {
+                const delta = getRandomInt(480, 760);
+                window.scrollBy({ top: delta, behavior: 'instant' });
+                const allCards = document.querySelectorAll('.card-area, .job-card-wrap');
+                const lastCard = allCards[allCards.length - 1];
+                if (lastCard && lastCard.scrollIntoView && stalledScrollCount >= 2) {
+                    try { lastCard.scrollIntoView({ behavior: 'instant', block: 'end' }); } catch (e) {}
+                }
+                dispatchSyntheticScroll();
+            } else if (Math.random() < 0.15 && window.scrollY > 300) {
+                window.scrollBy({ top: -getRandomInt(40, 95), behavior: scrollBehavior });
             } else if (tries % 5 === 0) {
-                window.scrollBy({ top: getRandomInt(540, 820), behavior: 'smooth' });
+                window.scrollBy({ top: getRandomInt(540, 820), behavior: scrollBehavior });
             } else {
-                window.scrollBy({ top: getRandomInt(260, 510), behavior: 'smooth' });
+                window.scrollBy({ top: getRandomInt(260, 510), behavior: scrollBehavior });
             }
 
             // 2. 检测 DOM 中是否已有未被处理（且未在已抓缓存/黑名单中）的新职位卡片
@@ -1876,11 +1990,13 @@
                 duplicateBatchCount++;
                 if (duplicateBatchCount <= 6) {
                     tries = Math.min(tries, 4);
+                    bottomTries = 0;
                     const allCards = document.querySelectorAll('.card-area, .job-card-wrap');
                     const lastCard = allCards[allCards.length - 1];
                     if (lastCard && lastCard.scrollIntoView) {
-                        try { lastCard.scrollIntoView({ behavior: 'smooth', block: 'end' }); } catch (e) {}
+                        try { lastCard.scrollIntoView({ behavior: scrollBehavior, block: 'end' }); } catch (e) {}
                     }
+                    if (useInstantFallback) dispatchSyntheticScroll();
                     notifyPopupStatus(`跳过新加载的重复卡片批次 (${duplicateBatchCount})，继续下滑...`);
                     scrollPollTimer = setTimeout(stepScroll, getRandomInt(1000, 1750));
                     return;
@@ -1891,24 +2007,51 @@
             if (scrollSessionHasNewJobs && (Date.now() - lastJobListInterceptedTime < 3800)) {
                 notifyPopupStatus(`已拦截新职位数据，等待页面渲染... (${tries})`);
                 if (tries > 8) tries = 8;
+                bottomTries = 0;
                 scrollPollTimer = setTimeout(stepScroll, getRandomInt(950, 1650));
                 return;
             }
 
-            // 4. 滚动至第 12 次时做一次触底滚动以激活 IntersectionObserver
+            // 4. 滚动至第 12 次时做一次即时触底滚动以激活 IntersectionObserver
             if (tries === 12) {
-                window.scrollTo({ top: document.body.scrollHeight - getRandomInt(20, 120), behavior: 'smooth' });
+                window.scrollTo({ top: document.body.scrollHeight - getRandomInt(20, 120), behavior: 'instant' });
+                dispatchSyntheticScroll();
             }
 
-            // 5. 触底与结束判定
+            // 5. 收紧触底与结束判定：仅在接口明确 hasMore=false，或页面可见且真正触底时才判定结束
             const isBottom = (window.innerHeight + window.scrollY) >= (document.documentElement.scrollHeight - 150);
-            if (tries >= 16 && (isBottom || lastJobListHasMore === false || tries >= 22)) {
+            if (isBottom) {
+                bottomTries++;
+            } else {
+                bottomTries = 0;
+            }
+
+            const apiConfirmedNoMore = lastJobListHasMore === false && tries >= 8;
+            const visibleConfirmedBottom = !document.hidden && isBottom && (bottomTries >= 10 || tries >= 16);
+
+            if (apiConfirmedNoMore || visibleConfirmedBottom) {
                 clearAllTimers();
                 detachNativeDebugger();
-                console.log(`[Boss Scraper] 全部抓取完成判定触发: 经过 ${tries} 次滚动未再发现待抓新职位卡片`);
+                console.log(`[Boss Scraper] 全部抓取完成判定触发: tries=${tries}, bottomTries=${bottomTries}, isBottom=${isBottom}, hasMore=${lastJobListHasMore}`);
                 alert(`🎉 抓取完毕！页面已触底且未发现更多待抓新职位，共缓存 ${scrapedData.length} 条数据。`);
                 isRunning = false;
+                isPausedForVisibility = false;
                 notifyPopupStatus('完毕');
+                return;
+            }
+
+            // 6. 未触底且 API 未确认结束，但连续滚动无进展（可能窗口半遮挡或渲染受限）：降速重试，绝不误停
+            if (stalledScrollCount >= 5) {
+                tries = Math.min(tries, 12);
+                notifyPopupStatus(`⚠️ 滚动位置未变化，可能窗口被遮挡或渲染受限，继续尝试加载...`);
+                scrollPollTimer = setTimeout(stepScroll, 3000);
+                return;
+            }
+
+            if (tries >= 22 && !isBottom && lastJobListHasMore !== false) {
+                tries = 12;
+                notifyPopupStatus(`页面尚未触底，继续尝试下拉加载...`);
+                scrollPollTimer = setTimeout(stepScroll, getRandomInt(2000, 3000));
                 return;
             }
 
